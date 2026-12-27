@@ -21,6 +21,7 @@ class NavigateActionDemo(Node):
         self.goal_future = None
         self.result_future = None
         self.cancel_future = None
+        self.goal_rejected = False
         self.terminal_confirmed = False
         self.done = False
         self.success = False
@@ -51,6 +52,7 @@ class NavigateActionDemo(Node):
             return
         if not goal_handle.accepted:
             self.get_logger().error('目标被拒绝。')
+            self.goal_rejected = True
             self.done = True
             return
         self.goal_handle = goal_handle
@@ -64,6 +66,8 @@ class NavigateActionDemo(Node):
             self.request_cancel()
 
     def on_result(self, future):
+        if self.terminal_confirmed:
+            return
         try:
             status = future.result().status
         except Exception as error:
@@ -103,9 +107,9 @@ class NavigateActionDemo(Node):
                and time.monotonic() < deadline):
             rclpy.spin_once(self, timeout_sec=0.1)
         if self.goal_handle is None:
-            if not self.done:
-                self.get_logger().error('目标发送结果未返回，无法确认取消。')
-            return self.done
+            if not self.goal_rejected:
+                self.get_logger().error('未确认导航服务器是否接受目标，请检查机器人状态。')
+            return self.goal_rejected
         if self.terminal_confirmed:
             return True
         self.request_cancel()
@@ -114,15 +118,15 @@ class NavigateActionDemo(Node):
             return False
         remaining = max(0.0, deadline - time.monotonic())
         rclpy.spin_until_future_complete(self, future, timeout_sec=remaining)
-        if not future.done() or not future.result().goals_canceling:
-            self.get_logger().error('导航服务器未确认取消目标。')
-            return False
         while rclpy.ok() and not self.terminal_confirmed and time.monotonic() < deadline:
-            if self.result_future is None or self.result_future.done():
+            if self.result_future is None:
                 break
-            rclpy.spin_once(self, timeout_sec=0.1)
+            if self.result_future.done():
+                self.on_result(self.result_future)
+                break
+            rclpy.spin_once(self, timeout_sec=min(0.1, max(0.0, deadline - time.monotonic())))
         if not self.terminal_confirmed:
-            self.get_logger().warning('取消已确认，但导航结束结果尚未确认。')
+            self.get_logger().warning('导航结束状态未确认，请检查机器人状态。')
         return self.terminal_confirmed
 
 
@@ -151,13 +155,13 @@ def main():
         node.send(args.x, args.y, args.yaw)
         deadline = time.monotonic() + args.timeout
         while rclpy.ok() and not node.done:
-            rclpy.spin_once(node, timeout_sec=0.2)
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
                 node.get_logger().error(
                     f'导航目标超过 {args.timeout:.1f} 秒，正在取消。')
-                node.cancel()
                 timed_out = True
                 break
+            rclpy.spin_once(node, timeout_sec=min(0.2, remaining))
     except Exception as error:
         node.get_logger().error(str(error))
     except KeyboardInterrupt:

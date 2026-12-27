@@ -11,6 +11,8 @@ from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 
+from .motion_safety import valid_timeout
+
 
 HELP = """
 TurtleBot 4 键盘控制
@@ -32,6 +34,13 @@ class KeyboardControl(Node):
         self.is_stopped = True
 
     def publish_key(self, key):
+        if key == ' ':
+            self.stop()
+            return
+        if not valid_timeout(self.get_parameter('key_timeout').value):
+            self.get_logger().error('键盘超时参数无效，已停止。')
+            self.stop()
+            return
         msg = Twist()
         linear_value = float(self.get_parameter('linear_speed').value)
         angular_value = float(self.get_parameter('angular_speed').value)
@@ -50,15 +59,16 @@ class KeyboardControl(Node):
         elif key == 'd':
             msg.angular.z = -angular
         self.command = msg
-        self.last_motion_key = time.monotonic() if key != ' ' else None
-        self.is_stopped = key == ' '
+        self.last_motion_key = time.monotonic()
+        self.is_stopped = False
         self.publisher.publish(msg)
 
     def publish_current(self):
         if self.last_motion_key is None:
             return
-        timeout = max(float(self.get_parameter('key_timeout').value), 0.0)
-        if time.monotonic() - self.last_motion_key <= timeout:
+        timeout = self.get_parameter('key_timeout').value
+        if (valid_timeout(timeout)
+                and time.monotonic() - self.last_motion_key <= timeout):
             self.publisher.publish(self.command)
         elif not self.is_stopped:
             self.stop()

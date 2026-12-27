@@ -25,6 +25,20 @@ def stamp_nanoseconds(stamp):
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
+def make_initial_pose(x, y, yaw, *, xy_variance=0.25, yaw_variance=0.0685):
+    """Build a map pose with planar uncertainty for the AMCL particle filter."""
+    message = PoseWithCovarianceStamped()
+    message.header.frame_id = 'map'
+    message.pose.pose.position.x = x
+    message.pose.pose.position.y = y
+    message.pose.pose.orientation.z = math.sin(yaw / 2.0)
+    message.pose.pose.orientation.w = math.cos(yaw / 2.0)
+    message.pose.covariance[0] = xy_variance
+    message.pose.covariance[7] = xy_variance
+    message.pose.covariance[35] = yaw_variance
+    return message
+
+
 def matches_initial_pose(pose, x, y, yaw, first_stamp_ns, now_ns):
     """Accept only a fresh, finite pose consistent with the requested start."""
     stamp = stamp_nanoseconds(pose.header.stamp)
@@ -101,7 +115,8 @@ def wait_for_initial_pose(node, publisher, message, pose, deadline):
                 latest_amcl_pose, *pose, seed_stamp_ns, now_ns)
             if confirmed:
                 transform = fresh_base_transform(buffer, 'map', now_ns)
-                if transform is not None and stamp_nanoseconds(transform.header.stamp) >= seed_stamp_ns:
+                if (transform is not None
+                        and stamp_nanoseconds(transform.header.stamp) >= seed_stamp_ns):
                     return True
             elif wall_now >= next_seed and publisher.get_subscription_count() > 0:
                 odom = fresh_base_transform(buffer, 'odom', now_ns)
@@ -133,22 +148,18 @@ def main():
         parser.error('duration 必须是大于 0 的有限数值')
     if not all(math.isfinite(value) for value in (args.x, args.y, args.yaw)):
         parser.error('x、y 和 yaw 必须是有限数值')
-    if not all(0.0 < value <= math.sqrt(float.fromhex('0x1.fffffffffffffp+1023'))
-               for value in (args.xy_stddev, args.yaw_stddev)):
+    xy_variance = args.xy_stddev * args.xy_stddev
+    yaw_variance = args.yaw_stddev * args.yaw_stddev
+    if not (args.xy_stddev > 0.0 and args.yaw_stddev > 0.0
+            and math.isfinite(xy_variance) and xy_variance > 0.0
+            and math.isfinite(yaw_variance) and yaw_variance > 0.0):
         parser.error('位置、朝向标准差必须为正，且方差必须是有限数值')
 
     rclpy.init()
     node = Node('initial_pose_publisher')
     publisher = create_initial_pose_publisher(node)
-    message = PoseWithCovarianceStamped()
-    message.header.frame_id = 'map'
-    message.pose.pose.position.x = args.x
-    message.pose.pose.position.y = args.y
-    message.pose.pose.orientation.z = math.sin(args.yaw / 2.0)
-    message.pose.pose.orientation.w = math.cos(args.yaw / 2.0)
-    message.pose.covariance[0] = args.xy_stddev * args.xy_stddev
-    message.pose.covariance[7] = message.pose.covariance[0]
-    message.pose.covariance[35] = args.yaw_stddev * args.yaw_stddev
+    message = make_initial_pose(args.x, args.y, args.yaw,
+                                xy_variance=xy_variance, yaw_variance=yaw_variance)
 
     node.get_logger().info(
         f'发布 AMCL 初始位姿: x={args.x:.2f}, y={args.y:.2f}, '

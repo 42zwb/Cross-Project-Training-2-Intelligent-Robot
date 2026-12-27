@@ -13,9 +13,13 @@ from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from .motion_safety import (
-    check_motion,
+    check_motion_geometry,
     finite_twist,
+    planar_twist,
+    scan_geometry,
     scan_is_valid,
+    stamp_is_fresh,
+    valid_timeout,
 )
 
 
@@ -53,6 +57,8 @@ class CollisionMonitor(Node):
         self.scan_message = None
         self.last_scan = None
         self.last_check = None
+        self._geometry_transform = None
+        self._geometry = None
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
 
@@ -67,6 +73,15 @@ class CollisionMonitor(Node):
 
     def on_scan(self, scan):
         """Cache the scan and its front-sector distance for diagnostics."""
+        self.scan_message = scan
+        self.last_scan = time.monotonic()
+        self.scan_valid = scan_is_valid(scan)
+        self._geometry_transform = None
+        self._geometry = None
+        self.nearest_front = math.inf
+        self.has_front_measurement = False
+        if not self.scan_valid:
+            return
         front_angle = float(self.get_parameter('front_angle').value)
         half_angle = front_angle / 2.0 if (
             math.isfinite(front_angle) and front_angle > 0.0) else -1.0
@@ -78,20 +93,20 @@ class CollisionMonitor(Node):
                 front.append(distance)
         self.nearest_front = min(front) if front else math.inf
         self.has_front_measurement = bool(front)
-        self.scan_valid = scan_is_valid(scan)
-        self.scan_message = scan
-        self.last_scan = time.monotonic()
 
     def scan_is_fresh(self):
         """Return True only for a fresh and structurally valid scan."""
         timeout = float(self.get_parameter('scan_timeout').value)
-        if not math.isfinite(timeout):
+        if (not valid_timeout(timeout) or not self.scan_valid
+                or self.last_scan is None
+                or time.monotonic() - self.last_scan > timeout):
             return False
-        timeout = max(timeout, 0.0)
-        return (
-            self.last_scan is not None
-            and time.monotonic() - self.last_scan <= timeout
-            and self.scan_valid
+        header = self.scan_message.header
+        if not header.frame_id and header.stamp.sec == header.stamp.nanosec == 0:
+            # Preserve the legacy frame-less and unstamped scan path.
+            return True
+        return stamp_is_fresh(
+            header.stamp, self.get_clock().now().nanoseconds, timeout,
         )
 
     def _scan_transform(self, scan):
@@ -108,12 +123,10 @@ class CollisionMonitor(Node):
                     base_frame, frame, Time())
             except TransformException:
                 return None
-            age = (
-                self.get_clock().now()
-                - Time.from_msg(transform.header.stamp)
-            ).nanoseconds * 1e-9
             timeout = float(self.get_parameter('tf_timeout').value)
-            if not -0.5 <= age <= timeout:
+            if not stamp_is_fresh(transform.header.stamp,
+                                  self.get_clock().now().nanoseconds,
+                                  timeout):
                 return None
             return transform
 
@@ -131,18 +144,14 @@ class CollisionMonitor(Node):
 
     def on_command(self, command):
         """Filter one command through the full swept-footprint check."""
-        output = Twist()
-        output.linear.x = command.linear.x
-        output.linear.y = command.linear.y
-        output.linear.z = command.linear.z
-        output.angular.x = command.angular.x
-        output.angular.y = command.angular.y
-        output.angular.z = command.angular.z
-        if not finite_twist(command):
+        if not finite_twist(command) or not planar_twist(command):
             self.get_logger().error(
-                '速度指令包含非有限数值，已改为停车。',
+                '速度指令包含非有限数值或底盘不支持的分量，已停车。',
                 throttle_duration_sec=1.0)
             self.publisher.publish(Twist())
+            return
+        if command.linear.x == command.angular.z == 0.0:
+            self.publisher.publish(command)
             return
         if not self.scan_is_fresh():
             self.get_logger().warning(
@@ -158,21 +167,31 @@ class CollisionMonitor(Node):
                 throttle_duration_sec=1.0)
             self.publisher.publish(Twist())
             return
-        check = check_motion(
-            self.scan_message,
-            transform,
+        translation = transform.transform.translation
+        rotation = transform.transform.rotation
+        transform_values = (
+            translation.x, translation.y, translation.z,
+            rotation.x, rotation.y, rotation.z, rotation.w,
+        )
+        if transform_values != self._geometry_transform:
+            self._geometry = scan_geometry(self.scan_message, transform)
+            self._geometry_transform = transform_values
+        check = check_motion_geometry(
+            self._geometry,
             command.linear.x,
             command.angular.z,
             **self._safety_parameters(),
         )
         self.last_check = check
+        output = Twist()
+        output.linear.x = command.linear.x * check.linear_scale
+        if check.angular_allowed:
+            output.angular.z = command.angular.z
         if check.linear_scale < 1.0:
-            output.linear.x *= check.linear_scale
             self.get_logger().warning(
                 check.reason or '前进方向障碍物较近，已限速。',
                 throttle_duration_sec=1.0)
         if not check.angular_allowed:
-            output.angular.z = 0.0
             message = check.reason or (
                 '旋转方向障碍物过近，'
                 '已停止转向。')

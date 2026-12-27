@@ -121,7 +121,7 @@ def generate_launch_description():
             "'0.12' if '", start_sim, "' == 'true' else '0.5'",
         ]), description='Initial AMCL position standard deviation in meters'),
         DeclareLaunchArgument('initial_yaw_stddev', default_value=PythonExpression([
-            "'0.12' if '", start_sim, "' == 'true' else '0.2617250475216141'",
+            "'0.12' if '", start_sim, "' == 'true' else '0.262'",
         ]), description='Initial AMCL heading standard deviation in radians'),
         DeclareLaunchArgument('model', default_value='lite', choices=['lite', 'standard']),
         # Direct forward navigation from the dock can spin the wheels against

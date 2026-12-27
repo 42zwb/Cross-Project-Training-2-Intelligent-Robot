@@ -30,12 +30,23 @@ def finite_twist(twist):
     return all(math.isfinite(value) for value in values)
 
 
+def planar_twist(twist):
+    """Return True when the command only uses the checked motion axes."""
+    return (twist.linear.y == twist.linear.z == 0.0
+            and twist.angular.x == twist.angular.y == 0.0)
+
+
+def valid_timeout(value):
+    """Return True for a finite, nonnegative watchdog interval."""
+    return math.isfinite(value) and value >= 0.0
+
+
 def stamp_is_fresh(stamp, now_ns, max_age=0.8, future_tolerance=0.5):
     """Compare a message stamp with the ROS clock, including simulated time."""
     nanoseconds = stamp.sec * 1_000_000_000 + stamp.nanosec
     age = (now_ns - nanoseconds) * 1e-9
     return (
-        nanoseconds > 0
+        valid_timeout(max_age) and nanoseconds > 0
         and 0 <= stamp.nanosec < 1_000_000_000
         and -future_tolerance <= age <= max_age
     )
@@ -65,22 +76,17 @@ def scan_is_valid(scan):
         return False
     if not 20 <= len(scan.ranges) <= 100_000:
         return False
-    return sum(beam_is_observed(value, scan) for value in scan.ranges) >= 20
+    observed = 0
+    for value in scan.ranges:
+        observed += beam_is_observed(value, scan)
+        if observed == 20:
+            return True
+    return False
 
 
-def _sector_angle(index):
-    return -math.pi + (index + 0.5) * 2.0 * math.pi / SECTOR_COUNT
-
-
-def _sector_index(angle):
-    normalized = math.atan2(math.sin(angle), math.cos(angle))
+def _sector_index(normalized):
     index = int((normalized + math.pi) / (2.0 * math.pi) * SECTOR_COUNT)
     return min(SECTOR_COUNT - 1, max(0, index))
-
-
-def _is_front_sector(index):
-    angle = _sector_angle(index)
-    return -math.pi / 2.0 <= angle <= math.pi / 2.0
 
 
 def scan_geometry(scan, transform):
@@ -102,11 +108,8 @@ def scan_geometry(scan, transform):
     )
     if not all(math.isfinite(value) for value in values):
         return None
-    norm = math.sqrt(
-        rotation.x * rotation.x + rotation.y * rotation.y
-        + rotation.z * rotation.z + rotation.w * rotation.w
-    )
-    if norm < 1e-6:
+    norm = math.hypot(rotation.x, rotation.y, rotation.z, rotation.w)
+    if not math.isfinite(norm) or norm < 1e-6:
         return None
     qx, qy, qz, qw = (
         rotation.x / norm, rotation.y / norm,
@@ -124,9 +127,10 @@ def scan_geometry(scan, transform):
     for index, value in enumerate(scan.ranges):
         angle = scan.angle_min + index * scan.angle_increment
         base_angle = yaw + angle
+        sine, cosine = math.sin(base_angle), math.cos(base_angle)
+        normalized = math.atan2(sine, cosine)
         seen = beam_is_observed(value, scan)
-        if -math.pi / 2.0 <= math.atan2(
-                math.sin(base_angle), math.cos(base_angle)) <= math.pi / 2.0:
+        if -math.pi / 2.0 <= normalized <= math.pi / 2.0:
             front_total += 1
             front_valid += int(seen)
         else:
@@ -134,25 +138,16 @@ def scan_geometry(scan, transform):
             rear_valid += int(seen)
         if not seen:
             continue
-        sectors[_sector_index(base_angle)] = True
+        sectors[_sector_index(normalized)] = True
         if math.isfinite(value):
             points.append((
-                translation.x + value * math.cos(base_angle),
-                translation.y + value * math.sin(base_angle),
+                translation.x + value * cosine,
+                translation.y + value * sine,
             ))
     return (
         np.asarray(points, dtype=float).reshape(-1, 2),
         sectors, front_total, front_valid, rear_total, rear_valid,
     )
-
-
-def _coverage(sectors, front):
-    indices = [
-        index for index in range(SECTOR_COUNT)
-        if _is_front_sector(index) == front
-    ]
-    total = len(indices)
-    return total > 0 and all(sectors[index] for index in indices)
 
 
 def check_motion(
@@ -175,6 +170,25 @@ def check_motion(
     around the circular footprint.  Invalid parameters or sensor geometry
     fail closed.
     """
+    return check_motion_geometry(
+        scan_geometry(scan, transform), linear_x, angular_z, robot_radius,
+        stop_distance, slow_distance, reaction_time, lateral_margin,
+        rotation_margin,
+    )
+
+
+def check_motion_geometry(
+    geometry,
+    linear_x,
+    angular_z,
+    robot_radius=0.175,
+    stop_distance=0.35,
+    slow_distance=0.70,
+    reaction_time=0.60,
+    lateral_margin=0.02,
+    rotation_margin=0.10,
+):
+    """Check motion using the projected points and coverage of one scan."""
     parameters = (
         robot_radius, stop_distance, slow_distance,
         reaction_time, lateral_margin, rotation_margin,
@@ -192,23 +206,26 @@ def check_motion(
         return MotionCheck(0.0, False, None, False, False, False,
                            '速度指令不是有限数值')
 
-    geometry = scan_geometry(scan, transform)
     if geometry is None:
         return MotionCheck(0.0, False, None, False, False, False,
                            '雷达数据或坐标变换无效')
     (points, sectors, front_total, front_valid,
      rear_total, rear_valid) = geometry
+    front_start = SECTOR_COUNT // 4
+    front_end = 3 * front_start
+    front_sectors = all(sectors[front_start:front_end])
+    rear_sectors = all(sectors[:front_start]) and all(sectors[front_end:])
     forward_covered = (
         front_total > 0
         and front_valid / front_total >= 0.9
-        and _coverage(sectors, True)
+        and front_sectors
     )
     backward_covered = (
         rear_total > 0
         and rear_valid / rear_total >= 0.9
-        and _coverage(sectors, False)
+        and rear_sectors
     )
-    full_covered = _coverage(sectors, True) and _coverage(sectors, False)
+    full_covered = front_sectors and rear_sectors
     nearest = None
     if len(points):
         distances = np.hypot(points[:, 0], points[:, 1])

@@ -1,0 +1,164 @@
+import argparse
+import math
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+
+from nav_msgs.msg import Odometry
+from PIL import Image
+import pytest
+import rclpy
+from sensor_msgs.msg import LaserScan
+import yaml
+
+from turtlebot4_tutorial import map_saver, mapping_patrol
+from turtlebot4_tutorial.map_tools import validate_map
+
+
+@pytest.fixture
+def patrol():
+    rclpy.init()
+    node = mapping_patrol.MappingPatrol()
+    try:
+        yield node
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+def test_default_patrol_keeps_full_turn_and_four_sides(patrol, monkeypatch):
+    segments = []
+    monkeypatch.setattr(patrol, 'run_segment', lambda *segment: segments.append(segment))
+    patrol.run()
+
+    assert segments == [(0.0, 0.50, 4.0 * math.pi)] + [
+        (0.15, 0.0, 6.0), (0.0, 0.50, math.pi),
+    ] * 4
+
+
+def test_patrol_services_pending_sensor_callbacks_between_commands(patrol, monkeypatch):
+    clock = [0.0]
+    commands = []
+    monkeypatch.setattr(mapping_patrol, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(patrol, 'publisher', SimpleNamespace(publish=commands.append))
+
+    scan = LaserScan()
+    scan.angle_increment = 0.1
+    scan.range_min = 0.1
+    scan.range_max = 12.0
+    scan.ranges = [1.0]
+    patrol.on_scan(scan)
+    odom = Odometry()
+    odom.pose.pose.orientation.w = 1.0
+    patrol.on_odom(odom)
+
+    callbacks = []
+
+    def spin_once(node, *, timeout_sec):
+        assert node is patrol
+        clock[0] += min(timeout_sec, 0.02)
+        callbacks.append(clock[0])
+        if len(callbacks) == 4:
+            odom.pose.pose.position.x = 0.04
+            patrol.on_odom(odom)
+
+    monkeypatch.setattr(rclpy, 'spin_once', spin_once)
+    patrol.run_segment(0.15, 0.0, 0.2)
+
+    assert len(callbacks) >= 4
+    assert [command.linear.x for command in commands] == [0.15, 0.0]
+
+
+def test_invalid_odometry_clears_recent_valid_pose(patrol):
+    odom = Odometry()
+    odom.pose.pose.orientation.z = 2.0
+    odom.pose.pose.orientation.w = 2.0
+    patrol.on_odom(odom)
+    assert patrol.odom_pose[2] == pytest.approx(math.pi / 2.0)
+    odom.pose.pose.orientation.z = 0.0
+    odom.pose.pose.orientation.w = 0.0
+    patrol.on_odom(odom)
+    assert patrol.odom_pose is None
+    assert patrol.last_odom is None
+
+
+def write_map(prefix, pixel, **metadata):
+    image = prefix.with_name(prefix.name + '.pgm')
+    Image.new('L', (2, 2), pixel).save(image)
+    path = prefix.with_name(prefix.name + '.yaml')
+    path.write_text(yaml.safe_dump({
+        'image': image.name, 'mode': 'trinary', 'resolution': 0.05,
+        'origin': [0, 0, 0], 'negate': 0, 'free_thresh': 0.196,
+        'occupied_thresh': 0.65, **metadata,
+    }), encoding='utf-8')
+    return path, image
+
+
+@pytest.mark.parametrize('failure', ['cli', 'timeout', 'invalid_metadata'])
+def test_map_saver_preserves_existing_pair_on_stage_failure(tmp_path, monkeypatch, failure):
+    prefix = tmp_path / 'warehouse.1'
+    path, image = write_map(prefix, 0)
+    previous = path.read_bytes(), image.read_bytes()
+    monkeypatch.setattr(map_saver, 'parse_cli_args', lambda parser: argparse.Namespace(
+        output=str(prefix), topic='map', timeout=0.1))
+    monkeypatch.setattr(map_saver, 'get_package_prefix', lambda package: str(tmp_path))
+
+    def save(command, *, check, timeout):
+        staged = Path(command[command.index('-f') + 1])
+        assert staged.parent.parent == tmp_path
+        write_map(staged, 205, free_thresh=0.25)
+        if failure == 'timeout':
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, 3 if failure == 'cli' else 0)
+
+    monkeypatch.setattr(subprocess, 'run', save)
+    assert map_saver.main() == (3 if failure == 'cli' else 1)
+    assert (path.read_bytes(), image.read_bytes()) == previous
+    assert set(tmp_path.iterdir()) == {path, image}
+
+
+def test_map_saver_rolls_back_if_metadata_cannot_be_published(tmp_path):
+    prefix = tmp_path / 'warehouse'
+    path, image = write_map(prefix, 0)
+    previous = image.read_bytes()
+    path.unlink()
+    path.mkdir()
+    directory = tmp_path / 'staging'
+    directory.mkdir()
+    staged = directory / prefix.name
+    write_map(staged, 205)
+
+    with pytest.raises(OSError):
+        map_saver.publish_map(staged, prefix)
+    assert image.read_bytes() == previous
+    assert path.is_dir()
+
+
+def test_map_saver_replaces_both_files_with_relative_image_reference(tmp_path):
+    prefix = tmp_path / 'warehouse'
+    path, image = write_map(prefix, 0)
+    directory = tmp_path / 'staging'
+    directory.mkdir()
+    staged = directory / prefix.name
+    next_path, next_image = write_map(staged, 205, origin=[1, 2, 0])
+    expected = next_path.read_bytes(), next_image.read_bytes()
+
+    map_saver.publish_map(staged, prefix)
+    assert (path.read_bytes(), image.read_bytes()) == expected
+    validate_map(path, expected_image_name=image.name)
+
+
+def test_map_validation_rejects_scalar_origin_and_quoted_zero_cannot_hide_unknown(tmp_path):
+    path, _ = write_map(tmp_path / 'map', 205, origin='000')
+    with pytest.raises(ValueError, match='origin'):
+        validate_map(path)
+    path, _ = write_map(tmp_path / 'map', 205, negate='0', free_thresh=0.25)
+    with pytest.raises(ValueError, match='未知'):
+        validate_map(path)
+
+
+def test_map_validation_decodes_scale_images(tmp_path):
+    path, image = write_map(tmp_path / 'map', 0, mode='scale')
+    image.write_bytes(b'P5\n10 10\n255\n\x00')
+    with pytest.raises(OSError):
+        validate_map(path)
