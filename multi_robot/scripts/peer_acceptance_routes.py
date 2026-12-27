@@ -4,6 +4,7 @@ import numpy as np
 from fleet_control.geometry import Grid, formation, plan_formation
 from fleet_control.peer_plans import validate_formation_plan
 from fleet_control.peer_protocol import MEMBERS, finite_pose
+from peer_acceptance_staging import release_candidates
 
 
 def short_patrol(grid, pose, others=(), *, length=.6, other_clearance=.85):
@@ -37,6 +38,24 @@ def short_patrol(grid, pose, others=(), *, length=.6, other_clearance=.85):
                     and grid.astar(pose, target, allowed) is not None
                     and grid.astar(target, anchor, allowed) is not None):
                 return [target, anchor]
+    return None
+
+
+def patrol_routes(replicas, poses):
+    routes = {}
+    for name in MEMBERS:
+        route = short_patrol(replicas[name], poses[name], [poses[n] for n in MEMBERS if n != name])
+        if route is None:
+            return None
+        routes[name] = route
+    return routes
+
+
+def patrol_release(replicas, poses):
+    """Only propose a retreat if all three normal routes exist afterwards."""
+    for release, moved in release_candidates(replicas, poses):
+        if patrol_routes(replicas, moved) is not None:
+            return release
     return None
 
 

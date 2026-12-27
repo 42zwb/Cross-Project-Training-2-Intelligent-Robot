@@ -120,6 +120,19 @@ def staging_release(grids, poses, seeds, *, peer_clearance=.9):
         return None
     if staging_plan(grids, poses, seeds, peer_clearance=peer_clearance) is not None:
         return None
+    for release, moved in release_candidates(grids, poses, peer_clearance=peer_clearance):
+        plan = staging_plan(grids, moved, seeds, peer_clearance=peer_clearance)
+        if plan is not None:
+            return dict(release, normal_plan=plan)
+    return None
+
+
+def release_candidates(grids, poses, *, peer_clearance=.9):
+    """Yield a checked departure and projected poses for a fresh route check."""
+    if (set(grids) != set(MEMBERS) or set(poses) != set(MEMBERS)
+            or not all(finite_pose(p) for p in poses.values())
+            or not math.isfinite(peer_clearance) or peer_clearance <= 0.):
+        return
     for owner in MEMBERS:
         grid, start = grids[owner], poses[owner]
         others = {n: p for n, p in poses.items() if n != owner}
@@ -140,12 +153,9 @@ def staging_release(grids, poses, seeds, *, peer_clearance=.9):
                 continue
             moved = dict(poses)
             moved[owner] = target
-            plan = staging_plan(grids, moved, seeds, peer_clearance=peer_clearance)
-            if plan is not None:
-                return dict(owner=owner, start=list(start), target=target, others=others,
-                    initial_separations={n: math.dist(start[:2], p[:2]) for n, p in others.items()},
-                    peer_clearance=peer_clearance, maximum_length=1., normal_plan=plan)
-    return None
+            yield dict(owner=owner, start=list(start), target=target, others=others,
+                initial_separations={n: math.dist(start[:2], p[:2]) for n, p in others.items()},
+                peer_clearance=peer_clearance, maximum_length=1.), moved
 
 
 def release_observation_valid(poses, release):
