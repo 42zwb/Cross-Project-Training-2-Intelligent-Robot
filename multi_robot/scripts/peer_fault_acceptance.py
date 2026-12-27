@@ -19,7 +19,7 @@ from fleet_control.peer_protocol import MEMBERS
 from fleet_mapping.grid import load_map
 from fleet_control.relative_evaluate import rows
 from acceptance_progress import AcceptanceProgress
-from peer_network_evidence import MotionRecorder, save_audit
+from peer_network_evidence import MotionRecorder, save_audit, stop_window
 from peer_acceptance_readiness import ReadinessHold, RecoverySpacingHold
 from peer_acceptance_routes import short_patrol
 from peer_acceptance_staging import (staging_plan, staging_release, release_segment_clear,
@@ -380,21 +380,14 @@ def main():
         # or decide when to terminate the exploration mission.
         samples = rows(run/'truth.jsonl')
         clock, failed = ('steady_time', failure_time) if monotonic_truth else ('sim_time', failure_sim)
-        window = [r for r in samples if failed <= r[clock] <= failed+2.0 and name in r['robots']]
-        stopped_at = None
-        for i in range(1, len(window)-2):
-            current = window[i]
-            tail = window[i:i+3]
-            p = current['robots'][name]
-            if (tail[-1][clock]-tail[0][clock] >= .18
-                and all(math.dist(t['robots'][name][:2], p[:2]) < .003
-                   and abs(math.atan2(math.sin(t['robots'][name][2]-p[2]), math.cos(t['robots'][name][2]-p[2]))) < .008 for t in tail)):
-                stopped_at = current[clock]-failed
-                break
+        window = [r for r in samples if failed <= r[clock] <= failed+2.0]
+        hold = stop_window(window, name, clock)
+        stopped_at = hold[0][clock]-failed if hold else None
         if stopped_at is None or stopped_at > 1.5 or authority is not None and authority > .8:
             raise AssertionError(dict(robot=name, authorization_stop=authority, physical_stop=stopped_at))
         return dict(authorization_stop_seconds=authority, physical_stop_seconds=stopped_at,
-                    physical_stop_clock=clock)
+                    physical_stop_clock=clock, fault_time=failed, stop_samples=len(hold),
+                    stop_hold_seconds=hold[-1][clock]-hold[0][clock])
 
     def restore(process, name, component):
         log = (run/name/('fault-restore-'+component+'.log')).open('a')
