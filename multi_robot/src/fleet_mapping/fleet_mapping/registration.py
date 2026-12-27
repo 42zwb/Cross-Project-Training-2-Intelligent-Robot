@@ -156,10 +156,8 @@ class _AssessmentView:
         return self.snapshot.occupied()
 
     @cached_property
-    def distance(self):
-        distance = ndimage.distance_transform_edt(self.snapshot.data < 65)
-        distance *= self.snapshot.resolution
-        return distance
+    def distance_cells(self):
+        return ndimage.distance_transform_edt(self.snapshot.data < 65)
 
     @cached_property
     def observed(self):
@@ -182,7 +180,7 @@ def assess(a, b, pose):
         seen = valid & (values >= 0)
         if seen.sum() < 20:
             return None
-        distances = source.distance[cells[seen, 1], cells[seen, 0]]
+        distances = source.distance_cells[cells[seen, 1], cells[seen, 0]]*source.snapshot.resolution
         supported = points[seen][distances < .13]
         # Removing uncertain evidence must not let a tiny matching fragment
         # certify two otherwise unrelated maps. Require actual obstacle
@@ -681,9 +679,19 @@ def dynamic_fusion(layers, resolution=0.05, padding=0.75, max_cells=1_000_000):
 
 
 def voronoi_mask(shape, resolution, origin, seeds, owner, margin=0.35):
-    yy, xx = np.indices(shape)
+    if owner not in seeds or any(not all(math.isfinite(v) for v in p[:2]) for p in seeds.values()):
+        raise ValueError('invalid regional seed')
+    yy, xx = np.ogrid[:shape[0], :shape[1]]
     x, y = origin[0]+(xx+0.5)*resolution, origin[1]+(yy+0.5)*resolution
-    keys = sorted(seeds)
-    distances = np.stack([(x-seeds[n][0])**2+(y-seeds[n][1])**2 for n in keys])
-    allowed = np.argmin(distances, axis=0) == keys.index(owner)
+
+    def squared_distance(seed):
+        return (x-seed[0])**2 + (y-seed[1])**2
+
+    own = squared_distance(seeds[owner])
+    allowed = np.ones(shape, dtype=bool)
+    for name, seed in seeds.items():
+        if name != owner:
+            # Match argmin over sorted names, including equidistant boundary cells.
+            other = squared_distance(seed)
+            allowed &= own < other if name < owner else own <= other
     return ndimage.distance_transform_edt(allowed)*resolution >= margin

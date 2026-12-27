@@ -227,6 +227,7 @@ class Grid:
         return ok
 
     def astar(self, start, goal, ok, *, cost_only=False):
+        """Find a safe path, optionally returning its cost without building the route."""
         s, t = self.cell(start), self.cell(goal)
         if not self.inside(s) or not self.inside(t) or not ok[t]:
             return None

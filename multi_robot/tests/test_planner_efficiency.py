@@ -27,6 +27,17 @@ def test_frontier_only_reconstructs_the_selected_observed_route(monkeypatch):
     assert route[1][-1] == goal
     assert all(grid.data[grid.cell(point)] == 0 for point in route[1])
 
+    calls.clear()
+
+    def unavailable_first_route(field, candidate):
+        calls.append(candidate)
+        return None if candidate == goal else reconstruct(field, candidate)
+
+    monkeypatch.setattr(grid, 'field_route', unavailable_first_route)
+    fallback = grid.frontiers((0., 0., 0.), None)
+    assert fallback is not None
+    assert calls == [goal, fallback[1]] and math.dist(goal, fallback[1]) >= .8
+
 
 def test_formation_reuses_identical_peer_blocks_and_keeps_first_optimal_order(monkeypatch):
     grid = Grid(np.zeros((80, 80), dtype=np.int16), .1, (-4., -4.))
