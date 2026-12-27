@@ -40,7 +40,7 @@ from .local_safety import FORMATION_TURN_MAXIMUM, SENSOR_TTL, inside_region
 from .peer_persistence import Journal
 from .peer_plans import validate_formation_plan, agreed_formation_plan
 from .peer_transport import PeerInbox
-from .peer_auction import valid_offer, quote_frontiers, frontier_winner
+from .peer_auction import FRONTIER_PARKING, valid_offer, quote_frontiers, frontier_winner
 
 FORMATION_LOCALIZATION_SETTLE_SECONDS = 1.2
 FORMATION_HEADING_CORRECTION_LIMIT = 2
@@ -734,6 +734,30 @@ class PeerAgent(Node):
         generation, mission = self.goal_generation, self.mission_id
         work = self.work
         target = work['target']
+        if work.get('frontier_id'):
+            # An exclusive lease may arrive minutes after a quote. Check
+            # the actual local goal against the CURRENT frame, map, route
+            # and peer poses before exposing it to Nav2 or the actuator.
+            token = work['frontier_id']
+            poses, boots = self.team_poses(), self.boots()
+            peers = [p for n, p in poses.items() if n != self.name]
+            valid = (self.grid is not None and self.pose is not None and self.aligned()
+                     and work['frame_epoch'] == self.mapping[1].frame_epoch
+                     and set(poses) == set(work['quoted_members'])
+                     and all(boots.get(n) == boot for n, boot in work['quoted_members'].items()))
+            if valid:
+                transform = self.team_transform()
+                proposal = dict(work, team_target=compose(transform, target))
+                valid = quote_frontiers(self.grid, self.pose, transform,
+                                        {self.name: proposal}, peers).get(token) is not None
+            if not valid:
+                self.record('frontier_replan', frontier_id=token, target=target,
+                            waiting_seconds=time.monotonic()-work['started'])
+                self.frontier_quotes.pop(token, None)
+                self.local_quotes = {}
+                self.last_plan = self.last_quote = 0.
+                self.cancel()
+                return
         goal = NavigateToPose.Goal()
         goal.pose = PoseStamped()
         goal.pose.header.frame_id, goal.pose.header.stamp = self.frame, self.get_clock().now().to_msg()
@@ -837,14 +861,17 @@ class PeerAgent(Node):
             # cracks just because the historical demo used truth to stop it.
             blacklist.extend(visits)
             team_from_local = self.team_transform()
+            occupied = []
             if aligned and unrestricted:
                 frame = self.mapping[1].frame_epoch
+                occupied.extend(compose(inverse(team_from_local), p)
+                                for n, p in self.team_poses().items() if n != self.name)
                 for _, peer, details in self.live().values():
                     if peer.robot_id != self.name and peer.frame_epoch == frame:
                         blacklist.extend(compose(inverse(team_from_local), p)
                                          for p in details.get('observed_viewpoints', []) if finite_pose(p))
                         if finite_pose(details.get('active_frontier_target')):
-                            blacklist.append(compose(inverse(team_from_local), details['active_frontier_target']))
+                            occupied.append(compose(inverse(team_from_local), details['active_frontier_target']))
         if grid is None or pose is None or mode not in ('ALIGNING', 'EXPLORING'):
             return None
         local_from_team = inverse(team_from_local)
@@ -898,7 +925,13 @@ class PeerAgent(Node):
                     proposal = verification
             resource = 'region/'+self.name
         else:
-            proposal = grid.frontiers(pose, None, blacklist=blacklist, visits=visits, min_travel=travel < 3.2)
+            endpoints = None
+            if occupied:
+                endpoints = np.ones(grid.data.shape, dtype=bool)
+                for x, y, _ in occupied:
+                    endpoints &= (grid.world_x-x)**2 + (grid.world_y-y)**2 >= FRONTIER_PARKING**2
+            proposal = grid.frontiers(pose, None, blacklist=blacklist, visits=visits,
+                                      min_travel=travel < 3.2, target_mask=endpoints)
             resource = 'team_motion'
         if proposal is None or (travel >= 3.2 and proposal[3]['visible_unknown_m2'] < .10):
             return dict(empty=True, regional=aligned and full and not unrestricted)
@@ -968,7 +1001,8 @@ class PeerAgent(Node):
         if winner and winner[0] == self.name and not self.work and not self.release_pending:
             offer = winner[1]
             resumed = self.mode == 'EXPLORED'
-            self.work = dict(offer, target=list(compose(inverse(self.team_transform()), offer['team_target'])), started=now)
+            self.work = dict(offer, target=list(compose(inverse(self.team_transform()), offer['team_target'])),
+                             quoted_members=dict(participants), started=now)
             self.request_id, self.request_sequence, self.resource = uuid.uuid4().hex, 0, 'team_motion'
             self.mode = 'EXPLORING'
             self.explore_done, self.empty_since = False, None

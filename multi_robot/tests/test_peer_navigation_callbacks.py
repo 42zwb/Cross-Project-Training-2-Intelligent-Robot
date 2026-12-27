@@ -1,10 +1,40 @@
 import threading
 from concurrent.futures import Future
 from types import SimpleNamespace
+import time
+import numpy as np
 
 from rclpy.clock import Clock
 
 from fleet_control.peer_agent import PeerAgent
+from fleet_control.geometry import Grid
+from fleet_control.peer_auction import quote_frontiers
+
+
+def test_frontier_is_rechecked_after_waiting_for_a_motion_lease():
+    # While robot3 waited ~116 s, robot1 parked next to its target (24/2).
+    node, events = agent_with_action()
+    node.name, node.pose = 'robot3', (10., 3., 0.)
+    node.grid = Grid(np.zeros((200, 340), np.int16), .05, (0., 0.))
+    peers = {'robot1': (8., 1., 0.), 'robot2': (10., 5., 0.), node.name: node.pose}
+    node.team_poses = lambda: peers
+    node.boots = lambda: {n: 'boot-'+n for n in peers}
+    node.aligned = lambda: True
+    node.mapping = (0., SimpleNamespace(frame_epoch='map'), {})
+    node.team_transform = lambda: (0., 0., 0.)
+    target = (14.25, 3.01, 0.)
+    node.work.update(target=target, team_target=target, frontier_id='stale', visible_unknown_m2=1.,
+                     frame_epoch='map', quoted_members=node.boots(), started=time.monotonic()-116.)
+    node.frontier_quotes = {'stale': {}}
+    node.request_id, node.resource = 'lease', 'team_motion'
+    cost = quote_frontiers(node.grid, node.pose, node.team_transform(), {node.name: node.work},
+                           [peers['robot1'], peers['robot2']])
+    assert cost['stale'] is not None
+    peers['robot1'] = (14.03, 2.45, 0.)
+    PeerAgent.send_goal(node)
+    assert node.work is None and not node.goal_sending and not node.visits
+    assert node.release_pending == ('lease', 'team_motion', 'mission')
+    assert not node.frontier_quotes and events[0][0] == 'frontier_replan'
 
 
 def agent_with_action(*replies):

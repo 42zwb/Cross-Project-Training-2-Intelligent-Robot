@@ -4,6 +4,11 @@ from fleet_mapping.registration import compose, inverse
 from .peer_protocol import MEMBERS, finite_pose
 
 
+FRONTIER_CLEARANCE = .85
+# Also reserve room for the navigation goal tolerance and map discretization.
+FRONTIER_PARKING = FRONTIER_CLEARANCE + .15
+
+
 def valid_offer(offer):
     return (isinstance(offer, dict) and isinstance(offer.get('frontier_id'), str)
             and 0 < len(offer['frontier_id']) <= 64 and finite_pose(offer.get('team_target'))
@@ -14,13 +19,16 @@ def valid_offer(offer):
 def quote_frontiers(grid, pose, team_from_local, offers, team_peers):
     local = inverse(team_from_local)
     peers = [compose(local, p) for p in team_peers]
-    allowed = grid.allowed(others=peers, other_clearance=.85)
+    allowed = grid.allowed(others=peers, other_clearance=FRONTIER_CLEARANCE)
     result = {}
     costs = {}
     for offer in offers.values():
         if not valid_offer(offer):
             continue
         target = compose(local, offer['team_target'])
+        if any(math.dist(target[:2], p[:2]) < FRONTIER_PARKING for p in peers):
+            result[offer['frontier_id']] = None
+            continue
         cell = grid.cell(target)
         if cell not in costs:
             costs[cell] = grid.astar(pose, target, allowed, cost_only=True)
