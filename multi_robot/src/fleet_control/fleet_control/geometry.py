@@ -180,9 +180,9 @@ class Grid:
         self.region_clearance = region_margin + robot_radius + 0.03
         self.inter_robot_clearance = 2.0 * robot_radius + 0.14
         self.h, self.w = self.data.shape
-        self.yy, self.xx = np.indices(self.data.shape)
-        self.world_x = self.origin[0] + (self.xx + .5) * res
-        self.world_y = self.origin[1] + (self.yy + .5) * res
+        yy, xx = np.ogrid[:self.h, :self.w]
+        self.world_x = np.broadcast_to(self.origin[0] + (xx + .5) * res, self.data.shape)
+        self.world_y = np.broadcast_to(self.origin[1] + (yy + .5) * res, self.data.shape)
         self._gain_cache = {}
         self._route_cache = {}
         self.clearance = ndimage.distance_transform_edt(
@@ -211,7 +211,7 @@ class Grid:
         if radius is None:
             radius = self.clearance_radius
         ok = (self.data == 0) & (self.free_clearance >= radius)
-        x, y = self.world_x, self.world_y
+        x, y = self.world_x[:1, :], self.world_y[:, :1]
         if region is not None:
             ok &= (
                 (x >= region[0] + self.region_clearance)
@@ -228,6 +228,8 @@ class Grid:
 
     def astar(self, start, goal, ok, *, cost_only=False):
         """Find a safe path, optionally returning its cost without building the route."""
+        if np.shape(ok) != self.data.shape:
+            raise ValueError('planning mask and grid dimensions must match')
         s, t = self.cell(start), self.cell(goal)
         if not self.inside(s) or not self.inside(t) or not ok[t]:
             return None
@@ -235,46 +237,49 @@ class Grid:
             # Only permit a small initial clearance relaxation, never tunnel through a wall.
             if self.data[s] != 0 or self.clearance[s] < 0.19:
                 return None
-        queue = [(0.0, 0.0, s)]
-        cost = {s: 0.0}
+        # One blocked border removes eight bounds checks per expansion.
+        # Row-major ids preserve the old (row, column) tie-break in the heap.
+        stride = self.w + 2
+        mask = np.zeros((self.h + 2, stride), dtype=bool)
+        mask[1:-1, 1:-1] = ok
+        walkable = memoryview(mask).cast('B')
+        start_id = (s[0] + 1) * stride + s[1] + 1
+        target_id = (t[0] + 1) * stride + t[1] + 1
+        steps = ((0, 1), (0, -1), (stride, 0), (-stride, 0),
+                 (stride, 1), (stride, -1), (-stride, 1), (-stride, -1))
+        queue = [(0.0, 0.0, start_id)]
+        cost = {start_id: 0.0}
         parent = {}
-        seen = set()
+        seen = bytearray(mask.size)
         while queue:
             _, g, u = heapq.heappop(queue)
-            if u in seen:
+            if seen[u]:
                 continue
-            seen.add(u)
-            if u == t:
+            seen[u] = 1
+            if u == target_id:
                 if cost_only:
                     return g * self.res
-                path = [u]
-                while u != s:
+                path = []
+                while True:
+                    path.append(self.point(divmod(u - stride - 1, stride)))
+                    if u == start_id:
+                        break
                     u = parent[u]
-                    path.append(u)
-                return g * self.res, [self.point(c) for c in path[::-1]]
-            for dy, dx in [
-                (0, 1),
-                (0, -1),
-                (1, 0),
-                (-1, 0),
-                (1, 1),
-                (1, -1),
-                (-1, 1),
-                (-1, -1),
-            ]:
-                v = (u[0] + dy, u[1] + dx)
-                if not self.inside(v) or not ok[v]:
+                path.reverse()
+                return g * self.res, path
+            for dy, dx in steps:
+                v = u + dy + dx
+                if not walkable[v] or seen[v]:
                     continue
-                if dy and dx and (not ok[u[0], v[1]] or not ok[v[0], u[1]]):
+                if dy and dx and (not walkable[u + dx] or not walkable[u + dy]):
                     continue
                 ng = g + (1.41421356237 if dx and dy else 1.0)
-                if ng < cost.get(v, float("inf")):
+                if ng < cost.get(v, math.inf):
                     cost[v] = ng
                     if not cost_only:
                         parent[v] = u
-                    heapq.heappush(
-                        queue, (ng + math.hypot(v[0] - t[0], v[1] - t[1]), ng, v)
-                    )
+                    y, x = divmod(v - stride - 1, stride)
+                    heapq.heappush(queue, (ng + math.hypot(y - t[0], x - t[1]), ng, v))
         return None
 
     def visible_unknown(self, cell, sensor_range=3.0):
