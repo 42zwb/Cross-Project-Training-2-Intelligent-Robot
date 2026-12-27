@@ -21,9 +21,13 @@ def create_initial_pose_publisher(node):
     return node.create_publisher(PoseWithCovarianceStamped, 'initialpose', qos)
 
 
+def stamp_nanoseconds(stamp):
+    return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
 def matches_initial_pose(pose, x, y, yaw, first_stamp_ns, now_ns):
     """Accept only a fresh, finite pose consistent with the requested start."""
-    stamp = pose.header.stamp.sec * 1_000_000_000 + pose.header.stamp.nanosec
+    stamp = stamp_nanoseconds(pose.header.stamp)
     p, q = pose.pose.pose.position, pose.pose.pose.orientation
     values = (p.x, p.y, p.z, q.x, q.y, q.z, q.w, *pose.pose.covariance)
     norm = math.sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w)
@@ -39,19 +43,99 @@ def matches_initial_pose(pose, x, y, yaw, first_stamp_ns, now_ns):
     return math.hypot(p.x - x, p.y - y) <= 1.0 and yaw_error <= 0.8
 
 
+def fresh_base_transform(buffer, frame, now_ns):
+    """Return a current, finite transform from the given frame to base_link."""
+    try:
+        transform = buffer.lookup_transform(frame, 'base_link', Time())
+    except TransformException:
+        return None
+    stamp_ns = stamp_nanoseconds(transform.header.stamp)
+    t, q = transform.transform.translation, transform.transform.rotation
+    if (stamp_ns <= 0 or not now_ns - 500_000_000 <= stamp_ns <= now_ns + 100_000_000
+            or not all(math.isfinite(value) for value in (t.x, t.y, t.z, q.x, q.y, q.z, q.w))
+            or not 0.99 <= math.hypot(q.x, q.y, q.z, q.w) <= 1.01):
+        return None
+    return transform
+
+
+def wait_for_initial_pose(node, publisher, message, pose, deadline):
+    """Seed active AMCL, then wait for its scan update and the complete TF chain."""
+    latest_amcl_pose = None
+
+    def on_amcl_pose(update):
+        nonlocal latest_amcl_pose
+        latest_amcl_pose = update
+
+    node.create_subscription(
+        PoseWithCovarianceStamped, 'amcl_pose', on_amcl_pose,
+        QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
+    lifecycle = node.create_client(GetState, 'amcl/get_state')
+    buffer = Buffer()
+    node.tf_listener = TransformListener(buffer, node)
+    state_future = None
+    active_checked_at = -math.inf
+    next_state_check = 0.0
+    next_seed = 0.0
+    seed_stamp_ns = 0
+
+    while rclpy.ok() and time.monotonic() < deadline:
+        wall_now = time.monotonic()
+        if state_future is not None and state_future.done():
+            try:
+                response = state_future.result()
+                if response is not None and response.current_state.label == 'active':
+                    active_checked_at = wall_now
+                else:
+                    active_checked_at = -math.inf
+            except Exception:
+                active_checked_at = -math.inf
+            state_future = None
+        if (state_future is None and wall_now >= next_state_check
+                and lifecycle.service_is_ready()):
+            state_future = lifecycle.call_async(GetState.Request())
+            next_state_check = wall_now + 0.5
+
+        now_ns = node.get_clock().now().nanoseconds
+        if now_ns > 0 and wall_now - active_checked_at <= 2.0:
+            confirmed = latest_amcl_pose is not None and matches_initial_pose(
+                latest_amcl_pose, *pose, seed_stamp_ns, now_ns)
+            if confirmed:
+                transform = fresh_base_transform(buffer, 'map', now_ns)
+                if transform is not None and stamp_nanoseconds(transform.header.stamp) >= seed_stamp_ns:
+                    return True
+            elif wall_now >= next_seed and publisher.get_subscription_count() > 0:
+                odom = fresh_base_transform(buffer, 'odom', now_ns)
+                if odom is not None:
+                    # Use an existing odometry stamp so AMCL can integrate from it.
+                    message.header.stamp = odom.header.stamp
+                    seed_stamp_ns = stamp_nanoseconds(message.header.stamp)
+                    publisher.publish(message)
+                    # Each publication resets the particle filter. Give it time for a scan.
+                    next_seed = wall_now + 3.0
+        rclpy.spin_once(node, timeout_sec=min(0.1, max(0.0, deadline - time.monotonic())))
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description='向 AMCL 发布初始位姿')
     parser.add_argument('x', nargs='?', type=float, default=0.0)
     parser.add_argument('y', nargs='?', type=float, default=0.0)
     parser.add_argument('yaw', nargs='?', type=float, default=0.0)
     parser.add_argument('--duration', type=float, default=4.0)
+    parser.add_argument('--xy-stddev', type=float, default=0.5,
+                        help='初始平面位置的标准差，单位 m')
+    parser.add_argument('--yaw-stddev', type=float, default=math.sqrt(0.0685),
+                        help='初始朝向的标准差，单位 rad')
     parser.add_argument('--wait-for-amcl', action='store_true',
-                        help='持续发布直到收到 AMCL 位姿，超时则报错')
+                        help='等待 AMCL 激活、雷达更新和定位 TF，超时则报错')
     args = parse_cli_args(parser)
     if not math.isfinite(args.duration) or args.duration <= 0.0:
         parser.error('duration 必须是大于 0 的有限数值')
     if not all(math.isfinite(value) for value in (args.x, args.y, args.yaw)):
         parser.error('x、y 和 yaw 必须是有限数值')
+    if not all(0.0 < value <= math.sqrt(float.fromhex('0x1.fffffffffffffp+1023'))
+               for value in (args.xy_stddev, args.yaw_stddev)):
+        parser.error('位置、朝向标准差必须为正，且方差必须是有限数值')
 
     rclpy.init()
     node = Node('initial_pose_publisher')
@@ -62,82 +146,33 @@ def main():
     message.pose.pose.position.y = args.y
     message.pose.pose.orientation.z = math.sin(args.yaw / 2.0)
     message.pose.pose.orientation.w = math.cos(args.yaw / 2.0)
-    message.pose.covariance[0] = 0.25
-    message.pose.covariance[7] = 0.25
-    message.pose.covariance[35] = 0.0685
-
-    latest_amcl_pose = None
-    first_stamp_ns = 0
-
-    def on_amcl_pose(pose):
-        nonlocal latest_amcl_pose
-        latest_amcl_pose = pose
-
-    if args.wait_for_amcl:
-        # A best-effort reader accepts either AMCL publisher reliability level.
-        node.create_subscription(
-            PoseWithCovarianceStamped, 'amcl_pose', on_amcl_pose,
-            QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
-        lifecycle = node.create_client(GetState, 'amcl/get_state')
-        state_future = None
-        amcl_active = False
-        active_checked_at = 0.0
-        tf_buffer = Buffer()
-        node.tf_listener = TransformListener(tf_buffer, node)
+    message.pose.covariance[0] = args.xy_stddev * args.xy_stddev
+    message.pose.covariance[7] = message.pose.covariance[0]
+    message.pose.covariance[35] = args.yaw_stddev * args.yaw_stddev
 
     node.get_logger().info(
         f'发布 AMCL 初始位姿: x={args.x:.2f}, y={args.y:.2f}, '
         f'yaw={args.yaw:.2f}')
     deadline = time.monotonic() + args.duration
     try:
-        while rclpy.ok() and time.monotonic() < deadline:
-            message.header.stamp = node.get_clock().now().to_msg()
-            stamp_ns = (message.header.stamp.sec * 1_000_000_000
-                        + message.header.stamp.nanosec)
-            if not first_stamp_ns and stamp_ns > 0:
-                first_stamp_ns = stamp_ns
-            publisher.publish(message)
-            rclpy.spin_once(node, timeout_sec=0.5)
-            if args.wait_for_amcl:
-                if state_future is not None and state_future.done():
-                    try:
-                        response = state_future.result()
-                        amcl_active = (response is not None
-                                       and response.current_state.label == 'active')
-                        active_checked_at = time.monotonic()
-                    except Exception:
-                        amcl_active = False
-                    state_future = None
-                if state_future is None and lifecycle.service_is_ready():
-                    state_future = lifecycle.call_async(GetState.Request())
-            now_ns = node.get_clock().now().nanoseconds
-            pose_confirmed = (latest_amcl_pose is not None and matches_initial_pose(
-                latest_amcl_pose, args.x, args.y, args.yaw, first_stamp_ns, now_ns))
-            tf_confirmed = False
-            if args.wait_for_amcl and tf_buffer.can_transform('map', 'odom', Time()):
-                try:
-                    transform = tf_buffer.lookup_transform('map', 'odom', Time())
-                    tf_stamp = (transform.header.stamp.sec * 1_000_000_000
-                                + transform.header.stamp.nanosec)
-                    t, q = transform.transform.translation, transform.transform.rotation
-                    tf_confirmed = (tf_stamp >= first_stamp_ns > 0
-                                    and now_ns - 2_000_000_000 <= tf_stamp
-                                    <= now_ns + 2_000_000_000
-                                    and all(math.isfinite(v) for v in
-                                            (t.x, t.y, t.z, q.x, q.y, q.z, q.w))
-                                    and 0.99 <= math.sqrt(
-                                        q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w) <= 1.01)
-                except TransformException:
-                    pass
-            if (args.wait_for_amcl and pose_confirmed and amcl_active and tf_confirmed
-                    and time.monotonic() - active_checked_at <= 2.0):
+        if args.wait_for_amcl:
+            if wait_for_initial_pose(node, publisher, message, (args.x, args.y, args.yaw), deadline):
                 node.get_logger().info('AMCL 已确认初始位姿。')
                 return 0
-        if args.wait_for_amcl:
             node.get_logger().error(
-                f'{args.duration:.1f} 秒内 AMCL 初始位姿、生命周期或 map 到 odom TF 未就绪；'
+                f'{args.duration:.1f} 秒内 AMCL 初始位姿、生命周期或 map 到 base_link TF 未就绪；'
                 '请检查地图、雷达、里程计和 AMCL。')
             return 1
+
+        next_seed = 0.0
+        while rclpy.ok() and time.monotonic() < deadline:
+            wall_now = time.monotonic()
+            now = node.get_clock().now()
+            if now.nanoseconds > 0 and wall_now >= next_seed:
+                message.header.stamp = now.to_msg()
+                publisher.publish(message)
+                next_seed = wall_now + 0.5
+            rclpy.spin_once(node, timeout_sec=min(0.1, max(0.0, deadline - time.monotonic())))
         return 0
     finally:
         node.destroy_node()
@@ -145,4 +180,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

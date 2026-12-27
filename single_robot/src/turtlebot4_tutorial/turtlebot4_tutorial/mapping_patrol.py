@@ -6,7 +6,7 @@ import rclpy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import LaserScan
 
@@ -23,8 +23,10 @@ class MappingPatrol(Node):
         self.declare_parameter('side_length', 0.90)
         self.declare_parameter('turn_angle', math.pi / 2.0)
         self.publisher = self.create_publisher(Twist, 'cmd_vel', 10)
-        self.create_subscription(LaserScan, 'scan', self.on_scan, qos_profile_sensor_data)
-        self.create_subscription(Odometry, 'odom', self.on_odom, 10)
+        self.create_subscription(
+            LaserScan, 'scan', self.on_scan,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.create_subscription(Odometry, 'odom', self.on_odom, 1)
         self.nearest_front = math.inf
         self.has_front_measurement = False
         self.last_scan = None
@@ -34,24 +36,28 @@ class MappingPatrol(Node):
     def on_odom(self, message):
         position = message.pose.pose.position
         orientation = message.pose.pose.orientation
+        norm = math.hypot(orientation.x, orientation.y, orientation.z, orientation.w)
+        if (not math.isfinite(norm) or norm == 0.0
+                or not all(math.isfinite(value) for value in (position.x, position.y))):
+            self.odom_pose = None
+            self.last_odom = None
+            return
+        x = orientation.x / norm
+        y = orientation.y / norm
+        z = orientation.z / norm
+        w = orientation.w / norm
         yaw = math.atan2(
-            2.0 * (orientation.w * orientation.z
-                   + orientation.x * orientation.y),
-            1.0 - 2.0 * (orientation.y ** 2 + orientation.z ** 2))
-        pose = (position.x, position.y, yaw)
-        if all(math.isfinite(value) for value in pose):
-            self.odom_pose = pose
-            self.last_odom = time.monotonic()
+            2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+        self.odom_pose = (position.x, position.y, yaw)
+        self.last_odom = time.monotonic()
 
     def on_scan(self, scan):
-        front = []
-        for index, distance in enumerate(scan.ranges):
-            angle = scan.angle_min + index * scan.angle_increment
-            if (abs(angle) < 0.35 and math.isfinite(distance)
-                    and scan.range_min <= distance <= scan.range_max):
-                front.append(distance)
-        self.nearest_front = min(front) if front else math.inf
-        self.has_front_measurement = bool(front)
+        self.nearest_front = min((
+            distance for index, distance in enumerate(scan.ranges)
+            if abs(scan.angle_min + index * scan.angle_increment) < 0.35
+            and math.isfinite(distance) and scan.range_min <= distance <= scan.range_max
+        ), default=math.inf)
+        self.has_front_measurement = math.isfinite(self.nearest_front)
         self.last_scan = time.monotonic()
 
     def scan_is_fresh(self):
@@ -68,23 +74,30 @@ class MappingPatrol(Node):
         target_turn = abs(angular) * duration
         if target_distance == 0.0 and target_turn == 0.0:
             return
+        if not all(math.isfinite(value) for value in (target_distance, target_turn, duration * 20.0)):
+            raise ValueError('建图动作的距离、角度和限时必须是有限数值')
         started_at = time.monotonic()
         deadline = started_at + max(30.0, duration * 20.0)
+        next_cycle = started_at
         start_pose = None
         last_yaw = None
         turned = 0.0
         blocked_since = None
         try:
             while rclpy.ok():
-                rclpy.spin_once(self, timeout_sec=0.0)
                 now = time.monotonic()
+                if now < next_cycle:
+                    # Each spin processes at most one callback. Service sensors
+                    # throughout the interval between velocity commands.
+                    rclpy.spin_once(self, timeout_sec=next_cycle - now)
+                    continue
+                next_cycle = now + 0.1
                 if now > deadline:
                     raise RuntimeError('里程计未在限时内达到建图动作目标，已停车。')
                 if self.last_odom is None or now - self.last_odom > 2.0:
                     self.publisher.publish(Twist())
                     if now - started_at > 5.0:
                         raise RuntimeError('里程计无数据或已超时，建图巡航已停车。')
-                    time.sleep(0.1)
                     continue
                 x, y, yaw = self.odom_pose
                 if start_pose is None:
@@ -107,10 +120,10 @@ class MappingPatrol(Node):
                     if turned >= target_turn:
                         break
                 last_yaw = yaw
-                scan_safe = (self.scan_is_fresh()
-                             and self.nearest_front > float(
-                                 self.get_parameter('stop_distance').value))
-                if linear > 0.0 and not scan_safe:
+                if linear > 0.0 and (
+                        not self.scan_is_fresh()
+                        or not self.nearest_front > float(
+                            self.get_parameter('stop_distance').value)):
                     if blocked_since is None:
                         blocked_since = now
                     self.publisher.publish(Twist())
@@ -126,7 +139,8 @@ class MappingPatrol(Node):
                     command.linear.x = linear
                     command.angular.z = angular
                     self.publisher.publish(command)
-                time.sleep(0.1)
+            else:
+                raise RuntimeError('ROS 已关闭，建图巡航未完成。')
         finally:
             if rclpy.ok():
                 self.publisher.publish(Twist())

@@ -23,6 +23,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time')
     map_file = LaunchConfiguration('map')
     params_file = LaunchConfiguration('params_file')
+    localization_params_file = LaunchConfiguration('localization_params_file')
     gz_args = LaunchConfiguration('gz_args')
     model = LaunchConfiguration('model')
     auto_initial_pose = LaunchConfiguration('auto_initial_pose')
@@ -70,6 +71,7 @@ def generate_launch_description():
         launch_arguments={
             'use_sim_time': use_sim_time,
             'map': map_file,
+            'params': localization_params_file,
             'namespace': namespace,
         }.items(),
     )
@@ -88,7 +90,9 @@ def generate_launch_description():
         executable='initial_pose_publisher',
         name='tutorial_initial_pose',
         output='screen',
-        arguments=[x, y, yaw, '--duration', '45.0', '--wait-for-amcl'],
+        arguments=[x, y, yaw, '--duration', '45.0', '--wait-for-amcl',
+                   '--xy-stddev', LaunchConfiguration('initial_xy_stddev'),
+                   '--yaw-stddev', LaunchConfiguration('initial_yaw_stddev')],
         parameters=[{'use_sim_time': use_sim_time}],
         namespace=namespace,
         remappings=[('/tf', 'tf'), ('/tf_static', 'tf_static')],
@@ -113,6 +117,12 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'auto_initial_pose', default_value='true',
             description='Publish the configured x, y and yaw start pose to AMCL'),
+        DeclareLaunchArgument('initial_xy_stddev', default_value=PythonExpression([
+            "'0.12' if '", start_sim, "' == 'true' else '0.5'",
+        ]), description='Initial AMCL position standard deviation in meters'),
+        DeclareLaunchArgument('initial_yaw_stddev', default_value=PythonExpression([
+            "'0.12' if '", start_sim, "' == 'true' else '0.2617250475216141'",
+        ]), description='Initial AMCL heading standard deviation in radians'),
         DeclareLaunchArgument('model', default_value='lite', choices=['lite', 'standard']),
         # Direct forward navigation from the dock can spin the wheels against
         # its low collision box while wheel odometry falsely reports progress.
@@ -134,6 +144,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'params_file', default_value=PathJoinSubstitution(
                 [tutorial, 'config', 'nav2_params.yaml'])),
+        DeclareLaunchArgument(
+            'localization_params_file', default_value=PathJoinSubstitution(
+                [tutorial, 'config', 'localization.yaml'])),
         OpaqueFunction(function=check_navigation_map),
         OpaqueFunction(function=launch_preflight, condition=IfCondition(start_sim)),
         GroupAction(actions=[simulation]),
