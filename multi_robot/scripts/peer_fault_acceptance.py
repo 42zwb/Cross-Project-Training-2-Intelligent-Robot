@@ -13,7 +13,7 @@ import numpy as np
 import yaml
 from rosgraph_msgs.msg import Clock
 from runtime_context import RuntimeClient
-from fleet_bringup.simulation_preflight import snapshot, _send, SESSION
+from fleet_bringup.simulation_preflight import snapshot, _send, read_process, still_alive, SESSION
 from fleet_control.geometry import Grid
 from fleet_control.peer_protocol import MEMBERS
 from fleet_mapping.grid import load_map
@@ -428,12 +428,26 @@ def main():
                             process = find(name, component)
                             progress.stage('process_fault_stop', 5, robot=name, component=component, action=action)
                             state = api.state(timeout=.05)
+                            if not still_alive(process):
+                                raise RuntimeError(f'{name}/{component} 故障注入前已经退出')
                             failed, sim = time.monotonic(), state['sim_time']
                             _send(process, signal.SIGSTOP if action == 'freeze' else signal.SIGINT)
                             progress.report['fault_injected'] = True
                             if action == 'freeze':
                                 resumed.append(process)
                             timing = stopping_sample(name, failed, sim)
+                            # A delivered signal alone is not evidence that the fault took effect.
+                            while action == 'exit' and still_alive(process) and time.monotonic()-failed < 5.:
+                                progress.check()
+                                time.sleep(.025)
+                            status = read_process(process.pid)
+                            if action == 'freeze':
+                                if not status or status.start != process.start or status.state not in ('T', 't'):
+                                    raise RuntimeError(f'{name}/{component} 未确认冻结')
+                            elif still_alive(process):
+                                raise RuntimeError(f'{name}/{component} 旧进程仍在运行，拒绝重复启动')
+                            timing.update(fault_pid=process.pid, fault_start=process.start,
+                                          fault_confirmed=True)
                             send('pause')
                             if action == 'freeze':
                                 _send(process, signal.SIGCONT)
@@ -659,9 +673,23 @@ def main():
                     assert peer.states[name][1].estop and state['robots'][name].get('goal') is None
                     wait(lambda s: (guard := recorder.latest(name)) and time.monotonic()-guard[0] < .5
                          and guard[1].get('estop'), 5)
-                send('clear-estop')
+                clear_started = time.monotonic()
+                clear_id = send('clear-estop')['command_id']
+                # A quorum reply can arrive before the last guard receives its release.
+                def released(state):
+                    for robot in MEMBERS:
+                        item = peer.states.get(robot)
+                        guard = recorder.latest(robot)
+                        if not item or item[1].mission_id != clear_id or item[1].estop:
+                            return False
+                        if (not guard or guard[0] < clear_started or time.monotonic()-guard[0] >= .5
+                                or guard[1].get('estop') is not False):
+                            return False
+                    return True
+                wait(released, 10)
                 send('pause')
-                record(dict(action='restart_preserves_estop_and_discards_goals', passed=True))
+                record(dict(action='restart_preserves_estop_and_discards_goals', passed=True,
+                            clear_command=clear_id, guards_released=list(MEMBERS)))
             (run/'peer-fault-summary.json').write_text(json.dumps(dict(passed=True, full_matrix=full_matrix,
                  completed_cases=len(report), process_cases=sum(r.get('component') is not None for r in report)), indent=2))
         finally:

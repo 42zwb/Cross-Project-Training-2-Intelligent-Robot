@@ -12,6 +12,8 @@ def stop_window(window, robot, clock):
     The probe normally samples about every 60 ms. Two sample intervals do not
     prove a 180 ms hold. Keep every intervening pose and the original tolerances.
     """
+    if any(not a[clock] < b[clock] for a, b in zip(window, window[1:])):
+        return []
     for i in range(1, len(window)-2):
         first = window[i]
         if robot not in first['robots']:
