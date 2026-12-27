@@ -80,6 +80,7 @@ class PeerAgent(Node):
         self.safety, self.pose, self.home, self.initial_team = {}, None, None, None
         self.pose_sim_time, self.pose_steady_time = None, None
         self.alignment_verified, self.alignment_hold, self.verified_at = False, None, None
+        self.rejoin_min_revision = 0
         self.alignment_ever_verified = False
         self.team_ready_since = None
         self.sequence, self.event_sequence, self.auth_sequence = 0, 0, 0
@@ -172,6 +173,7 @@ class PeerAgent(Node):
                 self.cancel()
                 self.alignment_verified, self.alignment_hold, self.verified_at = False, None, None
                 self.alignment_ever_verified = False
+                self.rejoin_min_revision = 0
                 self.team_ready_since = None
                 self.initial_team = None
                 self.seeds = {}
@@ -268,6 +270,15 @@ class PeerAgent(Node):
         return self.map_aligned() and self.alignment_verified
 
     def verify_alignment(self, now):
+        rejoining = self.epoch > 1 and not self.alignment_ever_verified
+        if rejoining and self.mapping:
+            # A new map can disprove every available retained reference.
+            # Once observed, this cannot be undone by an old proof, loss
+            # of readiness, or a subsequent empty diagnostics message.
+            checks = self.mapping[2].get('geometry', {}).get('checks', [])
+            if checks and all(c.get('reason') == 'geometry_threshold' for c in checks):
+                self.rejoin_min_revision = max(self.rejoin_min_revision,
+                                               max(c['revision'] for c in checks))
         if not self.map_aligned() or not self.local_ready:
             self.alignment_verified, self.alignment_hold, self.verified_at = False, None, None
         elif not self.alignment_verified:
@@ -285,8 +296,14 @@ class PeerAgent(Node):
                 first_ready = (self.alignment_ever_verified
                                or registered >= (hold[3] if hold else revision)
                                or (registered > 0 and self.epoch == 1 and not self.team_initialized))
-                if (hold is None or math.dist(hold[1][:2], self.pose[:2]) > .02
-                        or abs(angle(hold[1][2]-self.pose[2])) > .01
+                if rejoining:
+                    first_ready = first_ready and registered >= self.rejoin_min_revision
+                yaw_jump = hold is not None and abs(angle(hold[1][2]-self.pose[2])) > .01
+                if rejoining and yaw_jump:
+                    # The current grid may have been sampled before this
+                    # correction. Require a newer two-witness registration.
+                    self.rejoin_min_revision = max(self.rejoin_min_revision, revision + 1)
+                if (hold is None or yaw_jump or math.dist(hold[1][:2], self.pose[:2]) > .02
                         or math.dist(hold[2][:2], team_pose[:2]) > .02
                         or abs(angle(hold[2][2]-team_pose[2])) > .01):
                     self.alignment_hold = now, self.pose, team_pose, revision
@@ -295,6 +312,7 @@ class PeerAgent(Node):
                     self.alignment_ever_verified = True
                     self.record('local_alignment_verified', pose=self.pose,
                                 team_pose=team_pose, confirmed_local_revision=confirmed,
+                                rejoin_min_revision=self.rejoin_min_revision,
                                 registered_local_revision=registered,
                                 pose_sim_time=self.pose_sim_time, pose_steady_time=self.pose_steady_time)
 

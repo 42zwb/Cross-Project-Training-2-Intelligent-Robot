@@ -61,7 +61,7 @@ def apply_spawn_layout(cfg, layout):
 
 def prepare_agents(out, config, session_id, no_dashboard=False, acceptance_scene='none'):
     out = Path(out)
-    cfg = prepare(out, config, remove_lidar_visuals=False)
+    cfg = prepare(out, config, remove_lidar_visuals=False, peer_slam=True)
     if acceptance_scene != 'none':
         if acceptance_scene not in ('separated-rooms', 'symmetric-square'):
             raise ValueError('unknown negative acceptance scene')
