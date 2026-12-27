@@ -16,12 +16,16 @@ def quote_frontiers(grid, pose, team_from_local, offers, team_peers):
     peers = [compose(local, p) for p in team_peers]
     allowed = grid.allowed(others=peers, other_clearance=.85)
     result = {}
+    costs = {}
     for offer in offers.values():
         if not valid_offer(offer):
             continue
         target = compose(local, offer['team_target'])
-        route = grid.astar(pose, target, allowed)
-        result[offer['frontier_id']] = float(route[0]) if route else None
+        cell = grid.cell(target)
+        if cell not in costs:
+            costs[cell] = grid.astar(pose, target, allowed, cost_only=True)
+        cost = costs[cell]
+        result[offer['frontier_id']] = float(cost) if cost is not None else None
     return result
 
 

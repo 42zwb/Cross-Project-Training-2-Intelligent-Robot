@@ -75,6 +75,7 @@ def test_shutdown_cannot_claim_success_if_no_owned_simulator_is_found(monkeypatc
     "/probe@[ignition.msgs.Clock", "/probe@rosgraph_msgs/msg/Clock@",
     "/probe@unknown_msgs/msg/Unknown[ignition.msgs.Clock",
     "/probe@unknown_msgs/srv/Unknown",
+    "/probe@ros_gz_interfaces/srv/ControlWorld@ignition.msgs.WorldControl@",
 ])
 def test_native_bridge_rejects_invalid_specs_without_hanging_or_aborting(spec):
     env=dict(os.environ,ROS_DOMAIN_ID="229",IGN_PARTITION="fleet_bridge_invalid_spec")

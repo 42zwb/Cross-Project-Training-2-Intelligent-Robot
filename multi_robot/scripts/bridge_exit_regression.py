@@ -23,6 +23,7 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--rounds", type=int, default=10)
 p.add_argument("--output", required=True)
 p.add_argument("--stock", action="store_true")
+p.add_argument("--lazy", action="store_true", help="verify lazy bridge configuration and payload")
 p.add_argument("--domain", type=int, default=231)
 p.add_argument("--valgrind")
 a = p.parse_args()
@@ -62,12 +63,15 @@ try:
         before = dict(counts)
         cmd = [str(binary), "/fleet_bridge_probe/clock@rosgraph_msgs/msg/Clock[ignition.msgs.Clock",
                "/fleet_bridge_probe/scan@sensor_msgs/msg/LaserScan[ignition.msgs.LaserScan"]
+        if a.lazy:
+            cmd += ["--ros-args", "-p", "lazy:=true"]
         if a.valgrind:
             tool = Path(a.valgrind).resolve()
             env["VALGRIND_LIB"] = str(tool.parents[1] / "libexec/valgrind")
             cmd = [str(tool), "--leak-check=no", "--error-exitcode=98",
                    "--log-file=" + str(out / f"memcheck-{index}.txt")] + cmd
-        with (out / f"bridge-{index}.log").open("w") as log:
+        log_path = out / f"bridge-{index}.log"
+        with log_path.open("w") as log:
             child = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
             started = time.monotonic()
             end = started + (25 if a.valgrind else 10)
@@ -88,8 +92,11 @@ try:
                    "payload": payload, "payload_valid": not invalid,
                    "elapsed": time.monotonic() - started}
             row["pass"] = status == 0 and payload["clock"] >= 10 and payload["scan"] >= 3 and not invalid
-            rows.append(row)
-            print(json.dumps(row), flush=True)
+        if a.lazy:
+            row["lazy_configured"] = log_path.read_text(errors="replace").count("(Lazy 1)") == 2
+            row["pass"] = row["pass"] and row["lazy_configured"]
+        rows.append(row)
+        print(json.dumps(row), flush=True)
 finally:
     if child is not None and child.poll() is None:
         child.kill(); child.wait()

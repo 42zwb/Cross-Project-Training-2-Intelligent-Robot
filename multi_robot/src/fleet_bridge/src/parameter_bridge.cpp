@@ -15,7 +15,9 @@
 // Parser adapted from ros_gz 0.244.26; lifecycle owned by fleet_bridge.
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include <rclcpp/rclcpp.hpp>
 #include "fleet_bridge/managed_bridge.hpp"
@@ -63,18 +65,13 @@ int configure_and_spin(
   const std::shared_ptr<fleet_bridge::ManagedBridge> & bridge_node,
   const std::vector<std::string> & filteredArgs)
 {
-  // Set lazy subscriber on a global basis
-  bool lazy_subscription = false;
-  bridge_node->declare_parameter<bool>("lazy", false);
-  bridge_node->get_parameter("lazy", lazy_subscription);
-
-  const std::string delim = "@";
-  const std::string delimGzToROS = "[";
-  const std::string delimROSToGz = "]";
+  const bool lazy_subscription = bridge_node->declare_parameter<bool>("lazy", false);
+  constexpr char delim = '@';
+  constexpr char delimGzToROS = '[';
+  constexpr char delimROSToGz = ']';
 
   // TODO(ivanpauno): Improve the parsing code later, it's hard to read ...
-  for (auto filteredArg : filteredArgs) {
-    std::string arg = filteredArg;
+  for (auto arg : filteredArgs) {
     auto delimPos = arg.find(delim);
     if (delimPos == std::string::npos || delimPos == 0) {
       usage();
@@ -84,7 +81,7 @@ int configure_and_spin(
     BridgeConfig config;
     config.ros_topic_name = arg.substr(0, delimPos);
     config.gz_topic_name = arg.substr(0, delimPos);
-    arg.erase(0, delimPos + delim.size());
+    arg.erase(0, delimPos + 1);
 
     // Get the direction delimiter, which should be one of:
     //   @ == bidirectional, or
@@ -112,7 +109,9 @@ int configure_and_spin(
     }
 
     config.ros_type_name = arg.substr(0, delimPos);
-    arg.erase(0, delimPos + delim.size());
+    if (delimPos != std::string::npos) {
+      arg.erase(0, delimPos + 1);
+    }
     if (config.ros_type_name.find("/srv/") != std::string::npos) {
       std::string gz_req_type_name;
       std::string gz_rep_type_name;
@@ -124,12 +123,12 @@ int configure_and_spin(
       }
       if (config.direction == BridgeDirection::BIDIRECTIONAL) {
         delimPos = arg.find(delim);
-        if (delimPos == std::string::npos || delimPos == 0) {
+        if (delimPos == std::string::npos || delimPos == 0 || delimPos + 1 == arg.size()) {
           usage();
           return -1;
         }
         gz_req_type_name = arg.substr(0, delimPos);
-        arg.erase(0, delimPos + delim.size());
+        arg.erase(0, delimPos + 1);
         gz_rep_type_name = std::move(arg);
       }
       try {
@@ -158,7 +157,8 @@ int configure_and_spin(
       usage();
       return -1;
     }
-    config.gz_type_name = arg;
+    config.gz_type_name = std::move(arg);
+    config.is_lazy = lazy_subscription;
     const auto before = bridge_node->bridge_count();
     bridge_node->add_bridge(config);
     const std::size_t expected = config.direction == BridgeDirection::BIDIRECTIONAL ? 2 : 1;

@@ -377,8 +377,9 @@ class PeerAgent(Node):
             if self.grid is None:
                 raise ValueError('本车地图不可用')
             allowed = self.grid.allowed()
+            local_from_team = inverse(self.team_transform())
             for slot in slots:
-                local = compose(inverse(self.team_transform()), slot)
+                local = compose(local_from_team, slot)
                 cell = self.grid.cell(local)
                 if not self.grid.inside(cell) or not allowed[cell]:
                     raise ValueError('队形槽位未知、受阻或超出观测地图')
@@ -419,9 +420,10 @@ class PeerAgent(Node):
             if self.name in routes:
                 previous = self.pose
                 local_from_team = inverse(self.team_transform())
+                allowed = self.grid.allowed()
                 for p in routes[self.name]:
                     goal = compose(local_from_team, p)
-                    if self.grid.astar(previous, goal, self.grid.allowed()) is None:
+                    if self.grid.astar(previous, goal, allowed) is None:
                         raise ValueError('巡逻航点未知、受阻或不可达')
                     previous = goal
         elif message.kind == 'explore' and not self.local_ready:
@@ -453,16 +455,13 @@ class PeerAgent(Node):
                 valid, reason = False, str(error)
             if order > self.last_command_order:
                 self.last_command_order = order
-                self.pending_mission = copy.deepcopy(message) if valid else None
                 if message.kind in ('pause', 'estop'):
                     self.cancel()
                     self.mode = 'ESTOP' if message.kind == 'estop' else 'IDLE'
                     self.estop = self.estop or message.kind == 'estop'
                 self.journal.update(estop=self.estop, last_command_order=list(order))
-            if valid:
-                # A transient local rejection must not poison this order for
-                # the rest of the same boot. A reboot has a different target ID.
-                self.pending_mission = copy.deepcopy(message)
+            # A retry may approve or withdraw an earlier local approval.
+            self.pending_mission = copy.deepcopy(message) if valid else None
             self.emit(CoordinationEvent.MISSION_VOTE, mission=message.command_id,
                       payload={'accepted': valid, 'reason': reason})
 
@@ -481,13 +480,19 @@ class PeerAgent(Node):
                     self.mission(message.task)
                 return
             if message.phase == message.MISSION_VOTE:
-                if payload.get('accepted'):
+                accepted = payload.get('accepted')
+                if accepted is True:
                     self.mission_votes.setdefault(message.mission_id, {})[robot] = message.boot_id
+                elif accepted is False:
+                    votes = self.mission_votes.get(message.mission_id)
+                    if votes is not None:
+                        votes.pop(robot, None)
                 return
             if message.phase == message.REQUEST:
+                peer = self.live().get(robot)
                 if (message.mission_id != self.mission_id or self.estop
                         or message.owner_id != robot or message.owner_boot != message.boot_id
-                        or robot not in self.live() or self.live()[robot][1].boot_id != message.boot_id):
+                        or peer is None or peer[1].boot_id != message.boot_id):
                     return
                 if message.resource.startswith('region/') and (
                         not self.all_aligned() or self.unrestricted
@@ -496,7 +501,7 @@ class PeerAgent(Node):
                 if (not payload.get('bootstrap') and self.mapping
                         and payload.get('frame_epoch') != self.mapping[1].frame_epoch):
                     return
-                if not payload.get('bootstrap') and not self.live()[robot][1].aligned:
+                if not payload.get('bootstrap') and not peer[1].aligned:
                     return
                 if robot == self.name:
                     self.grants.requested(message.request_id, message.mission_id, message.resource,
@@ -510,7 +515,8 @@ class PeerAgent(Node):
             if message.phase == message.GRANT and message.owner_id == self.name and message.owner_boot == self.boot:
                 self.grants.granted(robot, message.boot_id, message.request_id, message.mission_id,
                                     message.resource, message.request_sequence)
-            elif message.phase == message.RELEASE and message.owner_id == robot:
+            elif (message.phase == message.RELEASE and message.owner_id == robot
+                  and message.owner_boot == message.boot_id):
                 self.voter.release(robot, message.owner_boot, message.request_id, message.stopped)
             elif message.phase == message.BID and message.mission_id == self.mission_id:
                 if payload.get('operation') == 'frontier_quotes':
@@ -586,15 +592,33 @@ class PeerAgent(Node):
             self.message = '执行航点巡逻'
 
     def _cancel_goal_handle(self, handle):
-        try:
-            handle.cancel_goal_async()
-        except Exception as error:
+        def failed(error):
             # An unconfirmed old goal may still be publishing anonymous Twist
             # commands. Do not issue another motion authorization in this boot.
             self.cancel_dispatch_failed = True
             self.nav_ready = False
-            self.mode, self.message = 'FAULT', 'Nav2 取消请求未发出，保持停车'
+            self.mode, self.message = 'FAULT', 'Nav2 取消未得到确认，保持停车'
             self.record('goal_action_error', stage='cancel', error=str(error))
+
+        def cancelled(future):
+            with self.lock:
+                if self.closed:
+                    return
+                try:
+                    response = future.result()
+                except Exception as error:
+                    failed(error)
+                    return
+                if response is not None and response.return_code == response.ERROR_REJECTED:
+                    failed('Nav2 rejected goal cancellation')
+
+        try:
+            future = handle.cancel_goal_async()
+        except Exception as error:
+            failed(error)
+        else:
+            if future is not None:
+                future.add_done_callback(cancelled)
 
     def cancel(self):
         self.goal_generation += 1
@@ -660,11 +684,14 @@ class PeerAgent(Node):
 
         def accepted(f):
             with self.lock:
+                current = generation == self.goal_generation and mission == self.mission_id and self.work is work
                 try:
                     handle = f.result()
-                except Exception:
+                except Exception as error:
+                    if current:
+                        self.record('goal_action_error', stage='goal_response', error=str(error))
                     handle = None
-                if generation != self.goal_generation or mission != self.mission_id or self.work is not work:
+                if not current:
                     if handle and handle.accepted:
                         self._cancel_goal_handle(handle)
                     return
@@ -1003,7 +1030,8 @@ class PeerAgent(Node):
             if self.pending_mission:
                 votes = self.mission_votes.get(self.pending_mission.command_id, {})
                 needed = 3 if self.pending_mission.kind in ('formation', 'regions') else 2
-                fresh_voters = {n for n, boot in votes.items() if self.boots().get(n) == boot}
+                boots = self.boots()
+                fresh_voters = {n for n, boot in votes.items() if boots.get(n) == boot}
                 owners = set(loads(self.pending_mission.argument)['routes']) if self.pending_mission.kind == 'patrol' else set()
                 if len(fresh_voters) >= needed and owners <= fresh_voters:
                     self.commit(self.pending_mission)
@@ -1062,11 +1090,11 @@ class PeerAgent(Node):
                 peers = [(b[1].get('score', -1e9), n) for n, b in self.peer_bids.items()
                          if now-b[0] < 1 and not b[1].get('empty') and b[1].get('resource') == 'team_motion']
                 owner = min([(-score, n) for score, n in peers] or [(0, self.name)])[1]
-                if (self.work and self.work['kind'] == 'explore' and self.aligned() and not self.all_aligned()
-                        and any(n != self.name and not self.live().get(n, (None, None, None))[1].aligned
-                                for _, n in peers if n in self.live())):
-                    self.cancel()
-                    self.last_plan = 0.
+                if self.work and self.work['kind'] == 'explore' and self.aligned() and not self.all_aligned():
+                    live = self.live()
+                    if any(n != self.name and not live[n][1].aligned for _, n in peers if n in live):
+                        self.cancel()
+                        self.last_plan = 0.
                 if self.work and self.resource.startswith('region/') and self.homing_pending():
                     self.cancel()
                 if (not self.work and not self.release_pending
@@ -1274,11 +1302,14 @@ class PeerAgent(Node):
     def formation_finish_tick(self, plan, now):
         self.formation_settled = False
         arrival = self.formation_arrival
-        poses = self.team_poses()
         if (self.estop or self.work or self.release_pending or not arrival or not self.stopped(now)
                 or self.pose_steady_time is None or self.pose_steady_time <= arrival[0]
                 or self.pose_sim_time is None or (arrival[1] is not None and self.pose_sim_time <= arrival[1])
-                or now-arrival[0] < FORMATION_LOCALIZATION_SETTLE_SECONDS or set(poses) != set(MEMBERS)):
+                or now-arrival[0] < FORMATION_LOCALIZATION_SETTLE_SECONDS):
+            self.formation_stable = None
+            return
+        poses = self.team_poses()
+        if set(poses) != set(MEMBERS):
             self.formation_stable = None
             return
         slot = plan['slots'][plan['assignment'][MEMBERS.index(self.name)]]
@@ -1299,10 +1330,10 @@ class PeerAgent(Node):
                                      bootstrap=False, resource='team_motion', started=now)
                     self.request_id, self.request_sequence, self.resource = uuid.uuid4().hex, 0, 'team_motion'
                     self.message = '等待队形航向纠偏的对等授权'
-        peers_settled = all(name == self.name or (peer.mission_id == self.mission_id
-                    and details.get('formation_plan_id') == plan['plan_id']
-                    and details.get('formation_settled') is True)
-                    for name, (_, peer, details) in self.live().items())
+        live = self.live()
+        peers_settled = all(name == self.name or (name in live and live[name][1].mission_id == self.mission_id
+                    and live[name][2].get('formation_plan_id') == plan['plan_id']
+                    and live[name][2].get('formation_settled') is True) for name in MEMBERS)
         good = self.formation_settled and peers_settled and formation_pass(
             [poses[n] for n in MEMBERS], plan['slots'], plan['assignment'], self.cfg['robot_radius'])
         self.formation_stable = (self.formation_stable or now) if good else None

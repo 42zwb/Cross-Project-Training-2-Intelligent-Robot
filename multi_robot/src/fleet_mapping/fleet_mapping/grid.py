@@ -6,6 +6,8 @@ import numpy as np
 import yaml
 from PIL import Image
 
+_FUSION_BATCH_CELLS = 65_536
+
 
 def valid_grid_message(message):
     """Reject malformed, oversized or nonplanar grids before allocating arrays."""
@@ -24,35 +26,45 @@ def valid_grid_message(message):
 
 def fuse(layers, shape=(240, 240), resolution=0.05, origin=(-6.0, -6.0)):
     result = np.full(shape, -1, dtype=np.int8)
-    yy, xx = np.indices(shape)
-    world_x = origin[0] + (xx + 0.5) * resolution
-    world_y = origin[1] + (yy + 0.5) * resolution
+    height, width = shape
+    world_x = origin[0] + (np.arange(width)[None, :] + 0.5) * resolution
+    world_y = origin[1] + (np.arange(height)[:, None] + 0.5) * resolution
+    rows = max(1, _FUSION_BATCH_CELLS // max(1, width))
     for data, res, ox, oy, oyaw, transform in layers:
         a = np.asarray(data)
         tx, ty, th = transform
         c, s = math.cos(th), math.sin(th)
+        origin_cos, origin_sin = math.cos(oyaw), math.sin(oyaw)
+        dx, dy = world_x - tx, world_y - ty
         # Pull each output centre into the source grid. Forward centre splatting
         # leaves holes when upsampling or rotating, fragmenting safe free space.
-        local_x = c * (world_x - tx) + s * (world_y - ty) - ox
-        local_y = -s * (world_x - tx) + c * (world_y - ty) - oy
-        origin_cos, origin_sin = math.cos(oyaw), math.sin(oyaw)
-        sx = np.floor((origin_cos * local_x + origin_sin * local_y) / res).astype(int)
-        sy = np.floor((-origin_sin * local_x + origin_cos * local_y) / res).astype(int)
-        inside = (sx >= 0) & (sy >= 0) & (sx < a.shape[1]) & (sy < a.shape[0])
-        values = np.full(shape, -1, dtype=np.int16)
-        values[inside] = a[sy[inside], sx[inside]]
-        result[(values >= 0) & (values <= 25) & (result != 100)] = 0
-        result[values >= 65] = 100
+        # Row batches bound the coordinate and index scratch arrays.
+        for start in range(0, height, rows):
+            band = slice(start, start + rows)
+            local_x = c * dx + s * dy[band] - ox
+            local_y = -s * dx + c * dy[band] - oy
+            sx = np.floor((origin_cos * local_x + origin_sin * local_y) / res).astype(int)
+            sy = np.floor((-origin_sin * local_x + origin_cos * local_y) / res).astype(int)
+            inside = (sx >= 0) & (sy >= 0) & (sx < a.shape[1]) & (sy < a.shape[0])
+            values = np.full(sx.shape, -1, dtype=np.int16)
+            values[inside] = a[sy[inside], sx[inside]]
+            out = result[band]
+            out[(values >= 0) & (values <= 25) & (out != 100)] = 0
+            out[values >= 65] = 100
 
         # Also forward-project occupied source samples. A small obstacle must
         # survive downsampling even if no coarse output centre lands inside it.
-        by, bx = np.where(a >= 65)
-        x = ox + origin_cos * ((bx + 0.5) * res) - origin_sin * ((by + 0.5) * res)
-        y = oy + origin_sin * ((bx + 0.5) * res) + origin_cos * ((by + 0.5) * res)
-        ix = np.floor((tx + c * x - s * y - origin[0]) / resolution).astype(int)
-        iy = np.floor((ty + s * x + c * y - origin[1]) / resolution).astype(int)
-        valid = (ix >= 0) & (iy >= 0) & (ix < shape[1]) & (iy < shape[0])
-        result[iy[valid], ix[valid]] = 100
+        source_rows = max(1, _FUSION_BATCH_CELLS // max(1, a.shape[1]))
+        for start in range(0, a.shape[0], source_rows):
+            by, bx = np.where(a[start:start + source_rows] >= 65)
+            source_x = (bx + 0.5) * res
+            source_y = (by + start + 0.5) * res
+            x = ox + origin_cos * source_x - origin_sin * source_y
+            y = oy + origin_sin * source_x + origin_cos * source_y
+            ix = np.floor((tx + c * x - s * y - origin[0]) / resolution).astype(int)
+            iy = np.floor((ty + s * x + c * y - origin[1]) / resolution).astype(int)
+            valid = (ix >= 0) & (iy >= 0) & (ix < width) & (iy < height)
+            result[iy[valid], ix[valid]] = 100
     return result
 
 

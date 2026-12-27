@@ -6,6 +6,7 @@ import json, math, time
 from pathlib import Path
 import yaml
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
 from geometry_msgs.msg import Twist
@@ -14,7 +15,8 @@ from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from tf2_ros import Buffer, TransformListener, TransformException
-from .health import scan_health, valid_odom, stamp_fresh, lidar_motion_check, peer_motion_clear
+from .health import (scan_health, valid_odom, stamp_fresh, lidar_motion_check,
+                     peer_motion_clear, planar_pose)
 
 
 class Safety(Node):
@@ -68,7 +70,7 @@ class Safety(Node):
                     qos_profile_sensor_data,
                 )
             )
-        self.create_timer(0.05, self.tick)
+        self.create_timer(0.05, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def sensor_cb(self, kind, name, msg):
         now = time.monotonic()
@@ -147,6 +149,7 @@ class Safety(Node):
 
     def tick(self):
         now = time.monotonic()
+        now_ns = self.get_clock().now().nanoseconds
         report = {}
         for i, r in enumerate(self.cfg["robots"]):
             n = r["name"]
@@ -157,21 +160,21 @@ class Safety(Node):
             odom_age = now - self.odoms[n][0] if n in self.odoms else None
             scan_valid, nearest = scan_health(self.scans[n][1]) if n in self.scans else (False, None)
             odom_valid = valid_odom(self.odoms[n][1]) if n in self.odoms else False
-            now_ns = self.get_clock().now().nanoseconds
             scan_stamp_ok = (n in self.scans and stamp_fresh(self.scans[n][1].header.stamp, now_ns)
                              and n in self.stamp_progress["scan"]
                              and now - self.stamp_progress["scan"][n][1] <= 0.8)
             odom_stamp_ok = (n in self.odoms and stamp_fresh(self.odoms[n][1].header.stamp, now_ns)
                              and n in self.stamp_progress["odom"]
                              and now - self.stamp_progress["odom"][n][1] <= 0.8)
-            localization_reason, localization_age = "", None
+            localization_reason, localization_age, pose = "", None, None
             try:
                 t = self.buffer.lookup_transform("map", n + "/base_link", rclpy.time.Time())
-                localization_age = (self.get_clock().now() - rclpy.time.Time.from_msg(t.header.stamp)).nanoseconds * 1e-9
-                p, q = t.transform.translation, t.transform.rotation
-                if not all(math.isfinite(v) for v in [p.x, p.y, q.x, q.y, q.z, q.w]):
+                stamp = t.header.stamp
+                pose = planar_pose(t.transform)
+                localization_age = (now_ns - stamp.sec * 1_000_000_000 - stamp.nanosec) * 1e-9
+                if pose is None:
                     localization_reason = "定位数据无效"
-                elif not -0.5 <= localization_age < 1.0:
+                elif not stamp_fresh(stamp, now_ns, max_age=1.0) or localization_age >= 1.0:
                     localization_reason = "定位超时"
             except TransformException:
                 localization_reason = "定位丢失"
@@ -274,9 +277,7 @@ class Safety(Node):
                                 out = Twist()
                                 reason = "其他机器人定位或里程计不可用"
                             else:
-                                p, q = t.transform.translation, t.transform.rotation
-                                heading = math.atan2(2*(q.w*q.z + q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
-                                if not peer_motion_clear((p.x, p.y), heading, out.linear.x,
+                                if not peer_motion_clear(pose[:2], pose[2], out.linear.x,
                                                          out.angular.z, peer_positions,
                                                          self.robot_radius, self.max_speed,
                                                          localization_age):
@@ -284,14 +285,9 @@ class Safety(Node):
                                     reason = "机器人间距保护"
                         if self.state.get("region_enabled", False):
                             bounds = self.state["regions"][i]
-                            p = t.transform.translation
-                            q = t.transform.rotation
-                            heading = math.atan2(
-                                2 * (q.w * q.z + q.x * q.y),
-                                1 - 2 * (q.y * q.y + q.z * q.z),
-                            )
-                            px = p.x + math.cos(heading) * out.linear.x * 0.6
-                            py = p.y + math.sin(heading) * out.linear.x * 0.6
+                            x, y, heading = pose
+                            px = x + math.cos(heading) * out.linear.x * 0.6
+                            py = y + math.sin(heading) * out.linear.x * 0.6
                             if (
                                 not bounds[0] + self.robot_radius + 0.02
                                 <= px

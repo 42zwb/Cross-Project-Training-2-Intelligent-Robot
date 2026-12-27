@@ -16,10 +16,15 @@ def scan_health(scan):
             or not 0 < abs(scan.angle_increment) <= 2 * math.pi
             or not 20 <= len(scan.ranges) <= 100_000):
         return False, None
-    values = [v for v in scan.ranges
-              if math.isfinite(v) and scan.range_min <= v <= scan.range_max]
-    observed = sum(observed_range(v, scan) for v in scan.ranges)
-    return observed >= 20, min(values) if values else None
+    observed, nearest = 0, math.inf
+    for value in scan.ranges:
+        if scan.range_min <= value <= scan.range_max:
+            observed += 1
+            if value < nearest:
+                nearest = value
+        elif value == math.inf:
+            observed += 1
+    return observed >= 20, nearest if nearest != math.inf else None
 
 
 def valid_odom(message):
@@ -34,6 +39,23 @@ def stamp_fresh(stamp, now_ns, max_age=0.8, future_tolerance=0.5):
     return ns > 0 and 0 <= stamp.nanosec < 1_000_000_000 and -future_tolerance <= age <= max_age
 
 
+def _normalized_rotation(rotation):
+    components = (rotation.x, rotation.y, rotation.z, rotation.w)
+    norm = math.hypot(*components)
+    if not math.isfinite(norm) or norm < 1e-6:
+        return None
+    return tuple(value / norm for value in components)
+
+
+def planar_pose(transform):
+    position = transform.translation
+    rotation = _normalized_rotation(transform.rotation)
+    if rotation is None or not all(math.isfinite(v) for v in (position.x, position.y)):
+        return None
+    x, y, z, w = rotation
+    return position.x, position.y, math.atan2(2*(w*z + x*y), 1-2*(y*y + z*z))
+
+
 def lidar_motion_check(scan, transform, speed, radius, angular_speed=0.0, check_backward=False):
     """Check a circular footprint swept along a straight stopping horizon.
 
@@ -42,14 +64,11 @@ def lidar_motion_check(scan, transform, speed, radius, angular_speed=0.0, check_
     must observe every five-degree sector of the motion-facing half-plane and
     at least 90% of its beams there. Positive infinity is an observed clear ray.
     """
-    p, q = transform.translation, transform.rotation
-    components = (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
-    if not all(math.isfinite(v) for v in components):
+    p = transform.translation
+    rotation = _normalized_rotation(transform.rotation)
+    if rotation is None or not all(math.isfinite(v) for v in (p.x, p.y, p.z)):
         return False, False
-    norm = math.sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w)
-    if norm < 1e-6:
-        return False, False
-    x, y, z, w = q.x/norm, q.y/norm, q.z/norm, q.w/norm
+    x, y, z, w = rotation
     # Rotate the lidar XY axes into base coordinates.
     xx, xy = 1-2*(y*y+z*z), 2*(x*y-w*z)
     yx, yy = 2*(x*y+w*z), 1-2*(x*x+z*z)
@@ -91,6 +110,9 @@ def peer_motion_clear(position, heading, speed, angular_speed, peers, radius, ma
     it is stopped. The extra 10 cm covers some localization and sampling error;
     it is a configured engineering margin, not a certified error bound.
     """
+    if not all(math.isfinite(v) for v in (*position, heading, speed, angular_speed,
+                                         radius, max_speed, own_pose_age)):
+        return False
     horizon = abs(speed) * 0.6 + 0.06 if abs(speed) > 0.001 else 0.0
     angular_margin = horizon * min(1.0, abs(angular_speed) * 0.3)
     base_margin = 2 * radius + 0.10 + angular_margin
@@ -99,10 +121,13 @@ def peer_motion_clear(position, heading, speed, angular_speed, peers, radius, ma
     for peer in peers:
         px, py = peer[:2]
         peer_age = peer[2] if len(peer) > 2 else 0.0
+        if not all(math.isfinite(v) for v in (px, py, peer_age)):
+            return False
         # Both poses may be old by up to the accepted TF freshness window.
         minimum = base_margin + max_speed * (0.6 + max(0.0, peer_age) + max(0.0, own_pose_age))
         rx, ry = px - position[0], py - position[1]
         along = max(0.0, min(horizon, rx * dx + ry * dy))
-        if math.hypot(rx - along * dx, ry - along * dy) <= minimum:
+        distance = math.hypot(rx - along * dx, ry - along * dy)
+        if not math.isfinite(distance) or distance <= minimum:
             return False
     return True

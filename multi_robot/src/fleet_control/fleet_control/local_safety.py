@@ -12,8 +12,9 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener, TransformException
 from fleet_interfaces.msg import (PeerState, MappingState, CoordinationEvent,
                                    LocalAuthorization, MissionCommand)
-from fleet_mapping.registration import compose
-from .health import scan_health, valid_odom, stamp_fresh, lidar_motion_check, peer_motion_clear
+from fleet_mapping.registration import compose, inverse
+from .health import (scan_health, valid_odom, stamp_fresh, lidar_motion_check,
+                     peer_motion_clear, planar_pose)
 from .peer_protocol import (MEMBERS, ReplayWindow, GrantTracker, lost_peer_radius, finite_pose,
                             command_targets_boot, command_is_current)
 from .peer_common import (STATE_QOS, EVENT_QOS, load_config, loads, dumps,
@@ -22,6 +23,7 @@ from .peer_persistence import Journal
 from .peer_transport import PeerInbox
 
 SENSOR_TTL = .65  # Leave scheduling margin inside the 0.8 s stop requirement.
+AUTH_TTL = .5
 FORMATION_TURN_MAXIMUM = .35
 
 
@@ -129,7 +131,11 @@ class LocalSafety(Node):
             self.progress[kind] = stamp, now
 
     def command(self, message):
-        self.command_data = time.monotonic(), message
+        now = time.monotonic()
+        if self.authorization and not self.estop:
+            received, auth = self.authorization
+            if now-received <= AUTH_TTL and auth.enabled and not auth.estop:
+                self.command_data = now, message
 
     def mapping_cb(self, message):
         if (message.session_id == self.session and message.robot_id == self.name
@@ -152,7 +158,7 @@ class LocalSafety(Node):
                             or isinstance(transform['sigma'], bool)
                             or not math.isfinite(transform['sigma']) or transform['sigma'] < 0):
                         return
-            except ValueError:
+            except (ValueError, OverflowError):
                 return
             if self.mapping and self.mapping[1].frame_epoch != message.frame_epoch:
                 self.peer_last = {}
@@ -222,10 +228,17 @@ class LocalSafety(Node):
                 or message.boot_id != self.boot or message.sequence <= self.auth_sequence):
             return
         self.auth_sequence = message.sequence
-        old = self.authorization[1] if self.authorization else None
-        if old is None or (old.request_id, old.mission_id) != (message.request_id, message.mission_id):
+        now = time.monotonic()
+        received, old = self.authorization if self.authorization else (0., None)
+        # Twist has no header or mission identity. Require a new sample when
+        # the authorization expires, becomes active again or changes context.
+        if (old is None or now-received > AUTH_TTL or not old.enabled or old.estop
+                or not message.enabled or message.estop
+                or (old.request_id, old.mission_id, old.resource, old.frame_epoch, old.bootstrap)
+                != (message.request_id, message.mission_id, message.resource,
+                    message.frame_epoch, message.bootstrap)):
             self.command_data = None
-        self.authorization = time.monotonic(), message
+        self.authorization = now, message
         if message.estop:
             if not self.estop:
                 self.estop = True
@@ -261,32 +274,38 @@ class LocalSafety(Node):
         odom_age = now-self.odom_data[0] if self.odom_data else None
         boots = {n: p.boot_id for n, (received, p) in self.peers.items()
                  if now-received < .8}
+        peer_localized = {}
         if self.mapping:
-            try:
-                transforms = loads(self.mapping[1].details_json)['transforms']
-                for other, (received, peer) in self.peers.items():
-                    tr = transforms.get(other)
-                    if other != self.name and tr and tr['boot_id'] == peer.boot_id and peer.local_ready:
-                        self.peer_last[other] = (compose(tr['transform'], pose_list(peer.pose)), received, tr.get('sigma', .05))
-            except (ValueError, KeyError, TypeError):
-                pass
+            transforms = self.mapping[2]['transforms']
+            for other, (received, peer) in self.peers.items():
+                tr = transforms.get(other)
+                if other != self.name and tr and tr['boot_id'] == peer.boot_id and peer.local_ready:
+                    try:
+                        team_pose = compose(tr['transform'], pose_list(peer.pose))
+                    except ValueError:
+                        peer_localized[other] = False
+                    else:
+                        peer_localized[other] = finite_pose(team_pose)
+                        if peer_localized[other]:
+                            self.peer_last[other] = team_pose, received, tr['sigma']
         if self.scan_data:
-            scan_valid = (scan_health(self.scan_data[1])[0] and scan_age < SENSOR_TTL
+            scan_valid = (scan_age < SENSOR_TTL
                           and stamp_fresh(self.scan_data[1].header.stamp, ros_now, max_age=SENSOR_TTL)
-                          and now-self.progress.get('scan', (None, 0))[1] < SENSOR_TTL)
+                          and now-self.progress.get('scan', (None, 0))[1] < SENSOR_TTL
+                          and scan_health(self.scan_data[1])[0])
         if self.odom_data:
-            odom_valid = (valid_odom(self.odom_data[1]) and odom_age < SENSOR_TTL
+            odom_valid = (odom_age < SENSOR_TTL
                           and stamp_fresh(self.odom_data[1].header.stamp, ros_now, max_age=SENSOR_TTL)
-                          and now-self.progress.get('odom', (None, 0))[1] < SENSOR_TTL)
+                          and now-self.progress.get('odom', (None, 0))[1] < SENSOR_TTL
+                          and valid_odom(self.odom_data[1]))
         try:
             t = self.buffer.lookup_transform(local_frame(self.name, self.cfg['map_epoch']), self.name+'/base_link', rclpy.time.Time())
-            p, q = t.transform.translation, t.transform.rotation
-            pose = (p.x, p.y, math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z)))
-            localization_ok = all(math.isfinite(v) for v in pose) and stamp_fresh(t.header.stamp, ros_now)
+            pose = planar_pose(t.transform)
+            localization_ok = pose is not None and stamp_fresh(t.header.stamp, ros_now)
         except TransformException:
             pass
         received, auth = self.authorization if self.authorization else (0., None)
-        auth_fresh = auth is not None and now-received <= .5
+        auth_fresh = auth is not None and now-received <= AUTH_TTL
         cmd, limits, command_reason = None, {}, ''
         if auth_fresh:
             self.apply_authorized_mission(auth, boots)
@@ -351,27 +370,22 @@ class LocalSafety(Node):
                         reason = '雷达坐标变换不可用'
                 if not reason and (out.linear.x or out.angular.z) and not auth.bootstrap:
                     try:
-                        details = loads(self.mapping[1].details_json)
-                        transforms = details['transforms']
                         team_from_local = pose_list(self.mapping[1].team_from_local)
-                        from fleet_mapping.registration import inverse
                         local_from_team = inverse(team_from_local)
                         fresh = []
                         for other in MEMBERS:
                             if other == self.name:
                                 continue
-                            value, tr = self.peers.get(other), transforms.get(other)
-                            localized = bool(value and tr and tr['boot_id'] == value[1].boot_id and value[1].local_ready)
-                            if localized:
-                                received, peer = value
-                                team_pose = compose(tr['transform'], pose_list(peer.pose))
-                                self.peer_last[other] = (team_pose, received, tr.get('sigma', .05))
+                            if peer_localized.get(other) is False:
+                                raise ValueError('同伴位置无效，不能确认运动区域安全')
                             if other not in self.peer_last:
                                 raise ValueError('同伴尚未定位，不能确认运动区域安全')
                             team_pose, received, sigma = self.peer_last[other]
                             other_pose = compose(local_from_team, team_pose)
+                            if not finite_pose(other_pose):
+                                raise ValueError('同伴位置无效，不能确认运动区域安全')
                             age = now-received
-                            if age <= .8 and localized:
+                            if age <= .8 and peer_localized.get(other):
                                 fresh.append((*other_pose[:2], age))
                             else:
                                 radius = lost_peer_radius(self.radius, self.speed, age, sigma)
@@ -388,7 +402,7 @@ class LocalSafety(Node):
                                      pose[1]+math.sin(pose[2])*out.linear.x*.6, pose[2])
                         if not inside_region(self.name, compose(team_from_local, predicted), limits, self.radius+.02):
                             reason = '分区边界保护'
-                    except (ValueError, KeyError, TypeError) as error:
+                    except (ValueError, KeyError, TypeError, OverflowError) as error:
                         reason = str(error)
         if reason:
             out = Twist()

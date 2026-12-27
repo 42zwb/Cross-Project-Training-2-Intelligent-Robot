@@ -1,5 +1,6 @@
 """Unknown-origin grid registration. Only observed local grids enter matching."""
 from dataclasses import dataclass
+from functools import cached_property
 import math
 import hashlib
 import cv2
@@ -66,13 +67,17 @@ class Snapshot:
     def points(self, pixels):
         return transform_points(self.origin, (np.asarray(pixels)+0.5)*self.resolution)
 
+    def _flat_points(self, cells):
+        y, x = np.divmod(cells, self.data.shape[1])
+        return self.points(np.column_stack([x, y]))
+
     def occupied(self, limit=5000, edges=False):
         occupied = self.data >= 65
         if edges:
             occupied &= ~ndimage.binary_erosion(occupied)
-        y, x = np.where(occupied)
-        step = max(1, int(math.ceil(len(x)/limit)))
-        return self.points(np.column_stack([x[::step], y[::step]]))
+        cells = np.flatnonzero(occupied)
+        step = max(1, int(math.ceil(len(cells)/limit)))
+        return self._flat_points(cells[::step])
 
     def samples(self, points):
         local = transform_points(inverse(self.origin), points)/self.resolution
@@ -140,18 +145,44 @@ def distinctive_support(points, resolution=.05):
                 and np.linalg.norm(np.ptp(points[remaining], axis=0)) >= .8)
 
 
+class _AssessmentView:
+    """Reuse map-only inputs across candidate poses within one fit."""
+
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+
+    @cached_property
+    def occupied(self):
+        return self.snapshot.occupied()
+
+    @cached_property
+    def distance(self):
+        distance = ndimage.distance_transform_edt(self.snapshot.data < 65)
+        distance *= self.snapshot.resolution
+        return distance
+
+    @cached_property
+    def observed(self):
+        cells = np.flatnonzero(self.snapshot.data >= 0)
+        stride = max(1, len(cells)//5000)
+        return self.snapshot._flat_points(cells[::stride])
+
+
 def assess(a, b, pose):
+    if not isinstance(a, _AssessmentView):
+        a = _AssessmentView(a)
+    if not isinstance(b, _AssessmentView):
+        b = a if a.snapshot is b else _AssessmentView(b)
     scores, rms_values, overlaps, conflicts = [], [], [], []
     for source, target, transform in ((a, b, pose), (b, a, inverse(pose))):
-        points = transform_points(transform, target.occupied())
+        points = transform_points(transform, target.occupied)
         if len(points) < 20:
             return None
-        values, cells, valid = source.samples(points)
+        values, cells, valid = source.snapshot.samples(points)
         seen = valid & (values >= 0)
         if seen.sum() < 20:
             return None
-        distance = ndimage.distance_transform_edt(source.data < 65)*source.resolution
-        distances = distance[cells[seen, 1], cells[seen, 0]]
+        distances = source.distance[cells[seen, 1], cells[seen, 0]]
         supported = points[seen][distances < .13]
         # Removing uncertain evidence must not let a tiny matching fragment
         # certify two otherwise unrelated maps. Require actual obstacle
@@ -159,7 +190,7 @@ def assess(a, b, pose):
         if (len(supported) < max(20, .20*len(points))
                 or np.linalg.eigvalsh(np.cov(supported.T))[0] < .02):
             return None  # A single observed line cannot determine SE(2).
-        if not distinctive_support(supported, source.resolution):
+        if not distinctive_support(supported, source.snapshot.resolution):
             return None
         # Fusion classifies 26..64 as uncertain, not free. A target obstacle
         # projected far into that band supplies no geometric contradiction.
@@ -176,10 +207,8 @@ def assess(a, b, pose):
         residual = np.sort(np.minimum(distances, .4))[:retained]
         rms_values.append(float(np.sqrt(np.mean(residual**2))))
         conflicts.append(float(np.mean((distances > 0.20) & (selected_values <= 25))))
-        yy, xx = np.where(target.data >= 0)
-        stride = max(1, len(xx)//5000)
-        observed = transform_points(transform, target.points(np.column_stack([xx[::stride], yy[::stride]])))
-        other, _, _ = source.samples(observed)
+        observed = transform_points(transform, target.observed)
+        other, _, _ = source.snapshot.samples(observed)
         overlaps.append(float(np.mean(other >= 0)))
     if min(overlaps) < 0.20 or max(conflicts) > 0.08:
         return None
@@ -266,8 +295,9 @@ def _refine_edges(source_edges, target_edges, initial, iterations=12):
         good_edges = distances < .20
         if good_edges.sum() < 20:
             break
-        fit = least_squares(lambda p: (transform_points(p, target_edges[good_edges])
-                          - source_edges[neighbors[good_edges]]).ravel(),
+        moving = target_edges[good_edges]
+        fixed = source_edges[neighbors[good_edges]]
+        fit = least_squares(lambda p: (transform_points(p, moving) - fixed).ravel(),
                             pose, loss='huber', f_scale=.04, max_nfev=15)
         pose = (float(fit.x[0]), float(fit.x[1]), angle(float(fit.x[2])))
     return pose
@@ -292,12 +322,13 @@ def _refine_edges_bidirectional(source_edges, target_edges, initial, iterations=
         if min(forward_mask.sum(), backward_mask.sum()) < 20:
             break
 
+        forward_moving, forward_fixed = target_edges[forward_mask], source_edges[forward_neighbors[forward_mask]]
+        backward_moving, backward_fixed = source_edges[backward_mask], target_edges[backward_neighbors[backward_mask]]
+
         def residual(p):
             return np.concatenate([
-                (transform_points(p, target_edges[forward_mask])
-                 - source_edges[forward_neighbors[forward_mask]]).ravel(),
-                (transform_points(inverse(p), source_edges[backward_mask])
-                 - target_edges[backward_neighbors[backward_mask]]).ravel()])
+                (transform_points(p, forward_moving) - forward_fixed).ravel(),
+                (transform_points(inverse(p), backward_moving) - backward_fixed).ravel()])
 
         fit = least_squares(residual, pose, loss='huber', f_scale=.04, max_nfev=15)
         pose = (float(fit.x[0]), float(fit.x[1]), angle(float(fit.x[2])))
@@ -313,15 +344,19 @@ def intrinsic_ambiguity(snapshot):
     Look for a substantial alternative placement of the observed map against
     itself, including free-space conflicts. No canvas/world edge is a wall.
     """
-    classes = np.where(snapshot.data < 0, 0, np.where(snapshot.data <= 25, 1,
-                       np.where(snapshot.data < 65, 2, 3))).astype(np.uint8)
-    key = (snapshot.resolution, classes.shape, hashlib.sha256(classes.tobytes()).digest())
+    classes = np.zeros(snapshot.data.shape, np.uint8)
+    classes[snapshot.data >= 0] = 1
+    classes[snapshot.data > 25] = 2
+    classes[snapshot.data >= 65] = 3
+    key = (snapshot.resolution, classes.shape, hashlib.sha256(classes).digest())
+    del classes
     if key in _symmetry_cache:
         return _symmetry_cache[key]
     edges = snapshot.occupied(3000, edges=True)
     result = False
     if len(edges) >= 40:
         centre = np.mean(edges, axis=0)[None, :]
+        view = _AssessmentView(snapshot)
         for initial in _geometry_hypotheses(snapshot, snapshot):
             if registration_cancelled():
                 return False
@@ -332,7 +367,7 @@ def intrinsic_ambiguity(snapshot):
             if (np.linalg.norm(transform_points(pose, centre)-centre) < .8
                     and abs(angle(pose[2])) < math.radians(20)):
                 continue
-            quality = assess(snapshot, snapshot, pose)
+            quality = assess(view, view, pose)
             if quality and quality[0] >= .85 and quality[1] >= .65 and quality[2] <= .10:
                 result = True
                 break
@@ -344,6 +379,8 @@ def intrinsic_ambiguity(snapshot):
 
 def register(a, b, diagnostics=None):
     """Return source-from-target or None; ambiguity is never forced to a pose."""
+    a_view = _AssessmentView(a)
+    b_view = a_view if b is a else _AssessmentView(b)
     if diagnostics is not None:
         diagnostics.clear()
         diagnostics.update(feature_matches=0, hypotheses=0,
@@ -356,7 +393,7 @@ def register(a, b, diagnostics=None):
         return match
 
     def evaluate(pose):
-        stats = assess(a, b, pose)
+        stats = assess(a_view, b_view, pose)
         if diagnostics is not None:
             category = ('unsupported' if stats is None else 'below_floor'
                         if stats[0] < .68 or stats[2] > .12 else 'plausible')
@@ -624,11 +661,14 @@ def dynamic_fusion(layers, resolution=0.05, padding=0.75, max_cells=1_000_000):
         return None
     corners = []
     for data, res, ox, oy, oyaw, pose in layers:
-        yy, xx = np.where(np.asarray(data) >= 0)
-        if not len(xx):
+        known = np.asarray(data) >= 0
+        rows = np.flatnonzero(known.any(axis=1))
+        if not len(rows):
             continue
-        bounds = [[xx.min()*res, yy.min()*res], [(xx.max()+1)*res, yy.min()*res],
-                  [(xx.max()+1)*res, (yy.max()+1)*res], [xx.min()*res, (yy.max()+1)*res]]
+        cols = np.flatnonzero(known.any(axis=0))
+        x0, x1 = cols[0]*res, (cols[-1]+1)*res
+        y0, y1 = rows[0]*res, (rows[-1]+1)*res
+        bounds = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
         corners.extend(transform_points(compose(pose, (ox, oy, oyaw)), bounds))
     if not corners:
         return None
