@@ -503,6 +503,12 @@ class Grid:
         return self.frontiers(start, None, reserved, blacklist, visits, target_mask=blocked)
 
 
+def turn_clearance_mask(mask, resolution, radius):
+    """Inset an existing partition by one additional robot radius and cell."""
+    depth = ndimage.distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1]*resolution
+    return depth > radius+resolution
+
+
 def region_entry_margin(robot_radius, region_margin, resolution):
     """The region mask plus the planner's footprint and raster clearance."""
     return region_margin+robot_radius+.03+(robot_radius+.10)+resolution

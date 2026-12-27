@@ -85,11 +85,17 @@ def test_layout_two_interrupted_frontier_is_deferred_only_for_the_car_crossing_i
     PeerAgent.interrupt_region(node)
     assert events == ['regional_approach_deferred', 'cancel']
     assert json.loads(node.log.getvalue())['mission_id'] == node.mission_id
-    assert node.deferred_regional == [(5.53, -.75, 0.)]
+    assert node.deferred_regional == [((5.53, -.75, 0.), node.pose)]
     assert not node.visits and not node.blacklist
     node.pose = seeds['robot2']
     PeerAgent.interrupt_region(node)
     assert events[-2:] == ['cancel', 'cancel'] and len(node.deferred_regional) == 1
+    node.deferred_regional.extend([((5., 0., 0.), (3.81, -1.63, 0.)),
+                                   ((6., 1., 0.), (3.76, -1.62, 0.))])
+    node.regional_travel = 3.3
+    assert PeerAgent.candidate(node) == dict(empty=True, regional=True, blocked_turn=True)
+    node.pose = (3.79, -1.63, 0.)
+    assert PeerAgent.candidate(node)['kind'] == 'return'
     PeerAgent.release_regions(node)
     assert node.unrestricted and not node.deferred_regional and not node.visits
 

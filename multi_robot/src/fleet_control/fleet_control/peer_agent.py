@@ -30,7 +30,7 @@ from fleet_mapping.registration import (angle, compose, inverse, dynamic_fusion,
                                         transform_points, voronoi_mask)
 from .geometry import (FORMATION_POSITION_TOLERANCE, FORMATION_YAW_TOLERANCE,
                        Grid, formation, plan_formation, formation_pass, region_return,
-                       region_entry_margin, private_observation_grid, yaw)
+                       region_entry_margin, private_observation_grid, turn_clearance_mask, yaw)
 from .health import scan_health, valid_odom, stamp_fresh
 from .peer_protocol import (MEMBERS, ReplayWindow, LeaseVoter, GrantTracker, digest,
                             finite_pose, choose_motion_owner, command_targets_boot, command_is_current)
@@ -341,7 +341,8 @@ class PeerAgent(Node):
     def limits(self):
         region = (self.mode == 'EXPLORING' and self.all_aligned() and not self.unrestricted
                   and self.work is not None and self.work.get('kind') != 'return')
-        return dict(region_enabled=region, seeds=self.seeds, regions=self.regions)
+        return dict(region_enabled=region, seeds=self.seeds, regions=self.regions,
+                    extra_turn_clearance=bool(region and self.regional_travel >= 3.2 and self.deferred_regional))
 
     def regions_exhausted(self):
         # Keep productive region holders parallel. One empty region is not a
@@ -386,7 +387,7 @@ class PeerAgent(Node):
             # Returning and reissuing the same target would preempt *all*
             # regional work again. This is neither a visit nor a global veto.
             target = tuple(self.work['target'])
-            self.deferred_regional.append(target)
+            self.deferred_regional.append((target, tuple(self.pose)))
             self.record('regional_approach_deferred', target=target, pose=self.pose, margin=margin)
         self.cancel()
 
@@ -825,12 +826,12 @@ class PeerAgent(Node):
             grid, pose, mode = self.grid, self.pose, self.mode
             raw_grid = self.raw_grid
             aligned, full = self.aligned(), self.all_aligned()
-            limits = self.limits()
             seeds, regions, unrestricted = dict(self.seeds), self.regions, self.unrestricted
+            deferred = list(self.deferred_regional)
             travel, blacklist, visits = self.travel, list(self.blacklist), list(self.visits)
             if aligned and full and not unrestricted:
                 travel = self.regional_travel
-                blacklist.extend(self.deferred_regional)
+                blacklist.extend(target for target, _ in deferred)
             # A stationary 360-degree scan at an attained viewpoint has already
             # observed its visible surface. Do not cycle forever over raster
             # cracks just because the historical demo used truth to stop it.
@@ -870,6 +871,17 @@ class PeerAgent(Node):
                     return dict(kind='return', target=[point[0], point[1], math.atan2(point[1]-pose[1], point[0]-pose[0])],
                                 score=100., bootstrap=False, resource='team_motion')
                 return dict(empty=True, regional=False)
+            if deferred and travel >= 3.2:
+                # Several different frontiers can require the same blocked
+                # turn. Hand the remaining area to the normal cooperative
+                # frontier auction, *after* returning and participating.
+                # No frontier is marked visited and this cannot terminate
+                # exploration: release still needs peer votes and a global scan.
+                last = deferred[-1][1]
+                if sum(math.dist(p[:2], last[:2]) <= .35 for _, p in deferred) >= 3:
+                    return dict(empty=True, regional=True, blocked_turn=True)
+                # Keep planner and navigation costmap equally conservative.
+                mask = turn_clearance_mask(mask, grid.res, grid.robot_radius)
             regional_data = grid.data.copy()
             regional_data[~mask] = 100
             regional = Grid(regional_data, grid.res, grid.origin, self.cfg['robot_radius'], self.cfg['region_margin'])
@@ -1159,7 +1171,8 @@ class PeerAgent(Node):
                             self.bid = result
                             if result and result.get('empty'):
                                 self.explore_done = True
-                                self.message = ('观测不足或存在配准歧义，保持停车等待新的共同观测' if mode == 'ALIGNING' else
+                                self.message = ('分区转弯反复受阻，等待共同释放分区后重新规划' if result.get('blocked_turn') else
+                                                '观测不足或存在配准歧义，保持停车等待新的共同观测' if mode == 'ALIGNING' else
                                                 '本区没有可行的新观测视点，等待其他分区完成后跨区补盲'
                                                 if result.get('regional') else '可达前沿已处理，等待同伴确认完成')
                                 if result.get('regional') and self.regions_exhausted():

@@ -28,7 +28,7 @@ from fleet_mapping.continuity import retained_geometry_job
 from fleet_mapping.registration import (ConstraintGraph, angle, assess, compose,
                                         dynamic_fusion, inverse, registration_job, transform_points, voronoi_mask, anchor_key,
                                         MIN_MATCH_SCORE, MAX_MATCH_RMS, initialize_registration_worker)
-from .geometry import peer_obstacle_grid, navigation_peer_radius
+from .geometry import peer_obstacle_grid, navigation_peer_radius, turn_clearance_mask
 from .ros_runtime import RosRuntime
 from .peer_protocol import MEMBERS, ReplayWindow, digest, lost_peer_radius
 from .peer_transport import PeerInbox
@@ -604,6 +604,8 @@ class LocalMapper(Node):
                                     & (pts[:, 1] >= b[1]+margin) & (pts[:, 1] <= b[3]-margin)).reshape(nav.shape)
                         else:
                             mask = voronoi_mask(nav.shape, self.cfg['resolution'], origin, seeds, self.name, margin)
+                        if limits.get('extra_turn_clearance'):
+                            mask = turn_clearance_mask(mask, self.cfg['resolution'], self.cfg['robot_radius'])
                         nav[~mask] = 100
                 except (ValueError, KeyError, TypeError):
                     nav[:] = 100
