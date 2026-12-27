@@ -22,9 +22,17 @@ from .peer_common import (STATE_QOS, EVENT_QOS, load_config, loads, dumps,
 from .peer_persistence import Journal
 from .peer_transport import PeerInbox
 
-SENSOR_TTL = .65  # Leave scheduling margin inside the 0.8 s stop requirement.
+# A world pause can take ~0.2 s to reach Gazebo. Reserve time inside
+# the 0.8 s end-to-end stop budget for propagation, a tick and scheduling.
+SENSOR_TTL = .4
 AUTH_TTL = .5
 FORMATION_TURN_MAXIMUM = .35
+
+
+def fresh_sensor(age, stamp, progress_at, now, ros_now):
+    # Replayed frames and a stopped ROS clock cannot renew the wall deadline.
+    return (0 <= age < SENSOR_TTL and 0 <= now-progress_at < SENSOR_TTL
+            and stamp_fresh(stamp, ros_now, max_age=SENSOR_TTL))
 
 
 def authorized_twist(auth, mission_kind, command_data, now):
@@ -289,14 +297,12 @@ class LocalSafety(Node):
                         if peer_localized[other]:
                             self.peer_last[other] = team_pose, received, tr['sigma']
         if self.scan_data:
-            scan_valid = (scan_age < SENSOR_TTL
-                          and stamp_fresh(self.scan_data[1].header.stamp, ros_now, max_age=SENSOR_TTL)
-                          and now-self.progress.get('scan', (None, 0))[1] < SENSOR_TTL
+            scan_valid = (fresh_sensor(scan_age, self.scan_data[1].header.stamp,
+                                       self.progress.get('scan', (None, -math.inf))[1], now, ros_now)
                           and scan_health(self.scan_data[1])[0])
         if self.odom_data:
-            odom_valid = (odom_age < SENSOR_TTL
-                          and stamp_fresh(self.odom_data[1].header.stamp, ros_now, max_age=SENSOR_TTL)
-                          and now-self.progress.get('odom', (None, 0))[1] < SENSOR_TTL
+            odom_valid = (fresh_sensor(odom_age, self.odom_data[1].header.stamp,
+                                       self.progress.get('odom', (None, -math.inf))[1], now, ros_now)
                           and valid_odom(self.odom_data[1]))
         try:
             t = self.buffer.lookup_transform(local_frame(self.name, self.cfg['map_epoch']), self.name+'/base_link', rclpy.time.Time())

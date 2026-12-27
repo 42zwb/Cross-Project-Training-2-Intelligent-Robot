@@ -45,6 +45,23 @@ def source_steady(info, received, wall_ns):
     return stamp
 
 
+def latest_truth(path):
+    """Read the last complete record, ignoring only an in-flight final line."""
+    with open(path, 'rb') as stream:
+        end = stream.seek(0, 2)
+        size = 8192
+        while True:
+            start = max(0, end-size)
+            stream.seek(start)
+            lines = stream.read(end-start).split(b'\n')
+            for line in reversed(lines[int(start > 0):-1]):
+                if line.strip():
+                    return json.loads(line)
+            if not start:
+                raise ValueError('缺少完整的暂停前真值样本')
+            size *= 2
+
+
 class MotionRecorder:
     """Drain an unspun observation node independently of blocking CLI calls.
 

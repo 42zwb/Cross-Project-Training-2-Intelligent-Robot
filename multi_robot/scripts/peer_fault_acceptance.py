@@ -19,7 +19,7 @@ from fleet_control.peer_protocol import MEMBERS
 from fleet_mapping.grid import load_map
 from fleet_control.relative_evaluate import rows
 from acceptance_progress import AcceptanceProgress
-from peer_network_evidence import MotionRecorder, save_audit, stop_window
+from peer_network_evidence import MotionRecorder, save_audit, stop_window, latest_truth
 from peer_acceptance_readiness import ReadinessHold, RecoverySpacingHold
 from peer_acceptance_routes import short_patrol
 from peer_acceptance_staging import (staging_plan, staging_release, release_segment_clear,
@@ -627,23 +627,26 @@ def main():
             if not args.skip_clock:
                 progress.report.update(case=dict(action='world_pause_and_resume'), fault_injected=False)
                 patrol('robot1')
-                latest = rows(run/'truth.jsonl')[-1]
-                command = ['ign', 'service', '-s', '/world/fleet_arena/control',
-                           '--reqtype', 'ignition.msgs.WorldControl', '--reptype', 'ignition.msgs.Boolean',
-                           '--timeout', '1500', '--req']
+                control = Path(__file__).resolve().parents[1]/'install/fleet_bridge/lib/fleet_bridge/fleet_world_control'
+                if not control.is_file():
+                    raise RuntimeError('缺少物理暂停工具，请重新编译 fleet_bridge')
                 progress.stage('world_pause_and_resume', 120)
+                # Read the last complete line immediately before the request.
+                # Avoid destroying an hour of decoded truth objects on the
+                # critical path. No truth data enters motion decisions.
+                latest = latest_truth(run/'truth.jsonl')
                 try:
                     failed = time.monotonic()
-                    response = subprocess.run(command+['pause: true'], capture_output=True, text=True,
-                                              check=True, timeout=5)
+                    subprocess.run([control, 'pause'], check=True, timeout=5)
+                    acknowledged = time.monotonic()
                     progress.report['fault_injected'] = True
-                    if 'true' not in response.stdout:
-                        raise RuntimeError('Gazebo 未确认暂停物理仿真：'+response.stdout)
                     until = failed+2.2
                     while time.monotonic() < until:
                         peer.spin(.02)
                     history = recorder.snapshot('robot1')[0]
                     nonzero = [t for t, v, w in history if t >= failed-.6 and (abs(v) > .001 or abs(w) > .001)]
+                    if not any(t < failed for t in nonzero):
+                        raise AssertionError('物理暂停前没有独立速度证据')
                     zeros = [t for t, v, w in history if t > max([failed]+nonzero)
                              and abs(v) < .001 and abs(w) < .001]
                     authority = min(zeros)-failed if zeros else math.inf
@@ -652,14 +655,19 @@ def main():
                     send('pause')
                 finally:
                     resumed_at = time.monotonic()
-                    subprocess.run(command+['pause: false'], capture_output=True, text=True, check=True, timeout=5)
+                    subprocess.run([control, 'resume'], check=True, timeout=5)
                 wait(lambda s: all(r.get('ready') and not r.get('goal') for r in s['robots'].values()), 120)
-                after = next(t for t in rows(run/'truth.jsonl')
+                truth = rows(run/'truth.jsonl')
+                if any(acknowledged+.2 < t['steady_time'] < resumed_at for t in truth):
+                    raise AssertionError('物理暂停确认后仍有新的真值采样')
+                after = next(t for t in truth
                              if t['steady_time'] > resumed_at and 'robot1' in t['robots'])
                 displacement = math.dist(latest['robots']['robot1'][:2], after['robots']['robot1'][:2])
                 if displacement > .05:
                     raise AssertionError('物理暂停/恢复后出现未授权位移：'+str(displacement))
                 record(dict(action='world_pause_and_resume', authorization_stop_seconds=authority,
+                            fault_time=failed, pause_ack_seconds=acknowledged-failed,
+                            before_sample_age=failed-latest['steady_time'],
                             resume_displacement=displacement, passed=True,
                             physical_observation='physics pause acknowledged; first resumed truth pose checked'))
             if not args.skip_restart_estop:
