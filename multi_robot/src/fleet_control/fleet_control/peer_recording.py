@@ -99,7 +99,9 @@ class NavigationRecorder:
             for (owner, channel), (received, message) in self.grids.items():
                 if owner != name:
                     continue
-                meta = message_to_ordereddict(message)
+                # Bulk data are saved verbatim below. Avoid converting every
+                # grid cell to a Python object only to discard the list.
+                meta = message_to_ordereddict(message, no_arr=True)
                 del meta['data']
                 metadata['grids'][channel] = dict(received=received, message=meta,
                     expected_frame=message.header.frame_id == expected)
@@ -109,7 +111,7 @@ class NavigationRecorder:
                         message.info.height, message.info.width)
             if name in self.scans:
                 received, scan = self.scans[name]
-                meta = message_to_ordereddict(scan)
+                meta = message_to_ordereddict(scan, no_arr=True)
                 del meta['ranges'], meta['intensities']
                 metadata['scan'] = dict(received=received, message=meta)
                 arrays['ranges'] = np.asarray(scan.ranges, np.float32)

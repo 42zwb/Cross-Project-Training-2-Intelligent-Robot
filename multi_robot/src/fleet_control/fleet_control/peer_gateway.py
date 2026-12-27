@@ -87,8 +87,9 @@ class PeerGateway(Node):
         state['arena'] = self.arena
         state['sim_time'] = self.get_clock().now().nanoseconds*1e-9
         state['wall_time'] = time.time()
-        self.statepub.publish(String(data=dumps(state)))
-        self.telemetry.write(dumps(state)+'\n')
+        encoded = dumps(state)
+        self.statepub.publish(String(data=encoded))
+        self.telemetry.write(encoded+'\n')
         for _, _, details in list(self.client.states.values()):
             for item in details.get('events', []):
                 key = (item['robot'], item['wall_time'], item['event'])

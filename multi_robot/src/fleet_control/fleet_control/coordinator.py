@@ -435,7 +435,7 @@ class Coordinator(Node):
             message.info.height, message.info.width = shape
             message.info.origin.position.x, message.info.origin.position.y = origin
             message.info.origin.orientation.w = 1.0
-            message.data = data.flatten().tolist()
+            message.data.frombytes(payload)
             self.peerpub[name].publish(message)
             if not hasattr(self, "last_peer_payload"):
                 self.last_peer_payload = {}
@@ -446,7 +446,7 @@ class Coordinator(Node):
         a = self.cfg["arena"]
         w = round((a[2] - a[0]) / res)
         h = round((a[3] - a[1]) / res)
-        yy, xx = np.indices((h, w))
+        yy, xx = np.ogrid[:h, :w]
         x = a[0] + (xx + 0.5) * res
         y = a[1] + (yy + 0.5) * res
         with self.lock:
@@ -462,7 +462,7 @@ class Coordinator(Node):
             m.info.origin.position.x = a[0]
             m.info.origin.position.y = a[1]
             m.info.origin.orientation.w = 1.0
-            m.data = (
+            m.data.frombytes(
                 np.where(
                     (x >= b[0] + margin)
                     & (x <= b[2] - margin)
@@ -472,8 +472,6 @@ class Coordinator(Node):
                     100,
                 )
                 .astype(np.int8)
-                .flatten()
-                .tolist()
             )
             self.maskpub[n].publish(m)
             f = CostmapFilterInfo()
