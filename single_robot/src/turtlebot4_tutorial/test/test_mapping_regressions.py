@@ -160,5 +160,5 @@ def test_map_validation_rejects_scalar_origin_and_quoted_zero_cannot_hide_unknow
 def test_map_validation_decodes_scale_images(tmp_path):
     path, image = write_map(tmp_path / 'map', 0, mode='scale')
     image.write_bytes(b'P5\n10 10\n255\n\x00')
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match='无法解码'):
         validate_map(path)

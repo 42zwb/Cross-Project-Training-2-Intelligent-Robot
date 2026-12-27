@@ -74,10 +74,11 @@ class MappingPatrol(Node):
         target_turn = abs(angular) * duration
         if target_distance == 0.0 and target_turn == 0.0:
             return
-        if not all(math.isfinite(value) for value in (target_distance, target_turn, duration * 20.0)):
+        max_duration = max(30.0, duration * 20.0)
+        if not all(math.isfinite(value) for value in (target_distance, target_turn, max_duration)):
             raise ValueError('建图动作的距离、角度和限时必须是有限数值')
         started_at = time.monotonic()
-        deadline = started_at + max(30.0, duration * 20.0)
+        deadline = started_at + max_duration
         next_cycle = started_at
         start_pose = None
         last_yaw = None

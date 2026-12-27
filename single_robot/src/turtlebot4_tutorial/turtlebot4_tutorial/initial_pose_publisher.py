@@ -167,7 +167,8 @@ def main():
     deadline = time.monotonic() + args.duration
     try:
         if args.wait_for_amcl:
-            if wait_for_initial_pose(node, publisher, message, (args.x, args.y, args.yaw), deadline):
+            pose = (args.x, args.y, args.yaw)
+            if wait_for_initial_pose(node, publisher, message, pose, deadline):
                 node.get_logger().info('AMCL 已确认初始位姿。')
                 return 0
             node.get_logger().error(

@@ -63,13 +63,16 @@ def read_map(path):
 
 def has_unsafe_unknowns(metadata, image):
     """Conservatively reject ambiguous gray 205 when it would load as free."""
-    with Image.open(image) as source:
-        source.load()
-        if (metadata.get('mode', 'trinary') != 'trinary' or int(metadata.get('negate', 0))
-                or float(metadata['free_thresh']) < (255.0 - 205.0) / 255.0):
-            return False
-        gray = source if source.mode == 'L' else source.convert('L')
-        return gray.histogram()[205] > 0
+    try:
+        with Image.open(image) as source:
+            source.load()
+            if (metadata.get('mode', 'trinary') != 'trinary' or int(metadata.get('negate', 0))
+                    or float(metadata['free_thresh']) < (255.0 - 205.0) / 255.0):
+                return False
+            gray = source if source.mode == 'L' else source.convert('L')
+            return gray.histogram()[205] > 0
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise ValueError(f'地图图像无法解码: {image}: {error}') from error
 
 
 def validate_map(path, *, expected_image_name=None):
@@ -90,7 +93,9 @@ def repair_map(path):
     if not has_unsafe_unknowns(metadata, image):
         return None
     with Image.open(image) as source:
-        if not set(source.convert('L').getdata()).issubset({0, 205, 254, 255}):
+        gray = source if source.mode == 'L' else source.convert('L')
+        if any(count for level, count in enumerate(gray.histogram())
+               if level not in {0, 205, 254, 255}):
             raise ValueError('混合灰度地图的语义不明确；请人工确认后修改阈值')
     backup = path.with_name(path.name + '.bak-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
     shutil.copy2(path, backup)
