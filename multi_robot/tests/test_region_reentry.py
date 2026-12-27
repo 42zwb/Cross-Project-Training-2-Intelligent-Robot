@@ -1,5 +1,7 @@
 """A real returned robot must be able to start its own regional routes."""
 from pathlib import Path
+import io
+import json
 import math
 import threading
 from types import SimpleNamespace
@@ -73,9 +75,16 @@ def test_layout_two_interrupted_frontier_is_deferred_only_for_the_car_crossing_i
     node.work = dict(kind='explore', target=[5.53, -.75, 0.])
     events = []
     node.cancel = lambda: events.append('cancel')
-    node.record = lambda event, **kw: events.append(event)
+    node.closed, node.log, node.events = False, io.StringIO(), []
+    node.boot, node.epoch = 'boot', 1
+    node.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=100_000_000_000))
+    def record(event, **kw):
+        PeerAgent.record(node, event, **kw)
+        events.append(event)
+    node.record = record
     PeerAgent.interrupt_region(node)
     assert events == ['regional_approach_deferred', 'cancel']
+    assert json.loads(node.log.getvalue())['mission_id'] == node.mission_id
     assert node.deferred_regional == [(5.53, -.75, 0.)]
     assert not node.visits and not node.blacklist
     node.pose = seeds['robot2']

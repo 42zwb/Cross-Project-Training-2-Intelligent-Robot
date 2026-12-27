@@ -387,8 +387,7 @@ class PeerAgent(Node):
             # regional work again. This is neither a visit nor a global veto.
             target = tuple(self.work['target'])
             self.deferred_regional.append(target)
-            self.record('regional_approach_deferred', target=target, pose=self.pose,
-                        margin=margin, mission_id=self.mission_id)
+            self.record('regional_approach_deferred', target=target, pose=self.pose, margin=margin)
         self.cancel()
 
     def motion_turn(self, now):
