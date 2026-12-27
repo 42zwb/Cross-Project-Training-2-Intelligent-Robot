@@ -525,7 +525,12 @@ def region_return(grid, pose, mask):
         return None
     points = np.column_stack([grid.origin[0]+(xx+.5)*grid.res,
                               grid.origin[1]+(yy+.5)*grid.res])
-    ranked = np.argsort(np.sum((points-pose[:2])**2, axis=1))
+    # A return exactly at the clearance limit easily crosses it again
+    # while Nav2 turns towards the next frontier. Prefer a short additional
+    # inward move, but retain the original admissible set in narrow aisles.
+    room = depth[yy, xx] - (grid.clearance_radius+.12+2*grid.res)
+    distance = np.linalg.norm(points-pose[:2], axis=1)
+    ranked = np.argsort(distance + 1.5*np.maximum(0., .30-room), kind='stable')
     tried = []
     for index in ranked:
         point = points[index]

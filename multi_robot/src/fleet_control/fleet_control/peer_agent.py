@@ -100,6 +100,7 @@ class PeerAgent(Node):
         self.travel, self.distance, self.trail, self.last_odom_pose = 0., 0., [], None
         self.regional_travel = 0.
         self.blacklist, self.visits, self.bid, self.peer_bids = [], [], None, {}
+        self.deferred_regional = []
         self.explore_done, self.empty_since, self.release_votes = False, None, {}
         self.quote_future, self.local_quotes, self.frontier_quotes = None, {}, {}
         self.last_quote, self.last_quote_emit = 0., 0.
@@ -352,6 +353,7 @@ class PeerAgent(Node):
     def release_regions(self):
         self.cancel()
         self.unrestricted = True
+        self.deferred_regional = []
         self.explore_done, self.empty_since = False, None
         self.bid, self.peer_bids, self.local_quotes, self.frontier_quotes = None, {}, {}, {}
         self.last_plan = 0.
@@ -372,6 +374,22 @@ class PeerAgent(Node):
                                      self.cfg.get('resolution', .05))
         return any(not inside_region(n, p, limits, margin)
                    for n, p in self.team_poses().items())
+
+    def interrupt_region(self):
+        """Keep a peer-induced stop retryable, defer our own unsafe approach."""
+        margin = region_entry_margin(self.cfg['robot_radius'], self.cfg['region_margin'],
+                                     self.cfg['resolution'])
+        limits = dict(region_enabled=True, seeds=self.seeds, regions=self.regions)
+        if (self.work.get('kind') == 'explore' and self.pose is not None
+                and not inside_region(self.name, compose(self.team_transform(), self.pose), limits, margin)):
+            # Nav2 can cut the inside of a turn even with a feasible grid path.
+            # Returning and reissuing the same target would preempt *all*
+            # regional work again. This is neither a visit nor a global veto.
+            target = tuple(self.work['target'])
+            self.deferred_regional.append(target)
+            self.record('regional_approach_deferred', target=target, pose=self.pose,
+                        margin=margin, mission_id=self.mission_id)
+        self.cancel()
 
     def motion_turn(self, now):
         if self.work and self.resource.startswith('region/') and self.homing_pending():
@@ -590,6 +608,7 @@ class PeerAgent(Node):
         self.active_command = copy.deepcopy(message)
         self.pending_mission = None
         self.explore_done, self.empty_since, self.bid, self.peer_bids = False, None, None, {}
+        self.deferred_regional = []
         self.formation_plan, self.formation_plans, self.formation_votes = None, {}, {}
         self.formation_validations, self.formation_emit_at = {}, 0.
         self.release_votes = {}
@@ -812,6 +831,7 @@ class PeerAgent(Node):
             travel, blacklist, visits = self.travel, list(self.blacklist), list(self.visits)
             if aligned and full and not unrestricted:
                 travel = self.regional_travel
+                blacklist.extend(self.deferred_regional)
             # A stationary 360-degree scan at an attained viewpoint has already
             # observed its visible surface. Do not cycle forever over raster
             # cracks just because the historical demo used truth to stop it.
@@ -1174,7 +1194,7 @@ class PeerAgent(Node):
                         self.cancel()
                         self.last_plan = 0.
                 if self.work and self.resource.startswith('region/') and self.homing_pending():
-                    self.cancel()
+                    self.interrupt_region()
                 if (not self.work and not self.release_pending
                         and not self.bid.get('frontier_id')
                         and not (self.bid['resource'].startswith('region/') and self.homing_pending()) and
