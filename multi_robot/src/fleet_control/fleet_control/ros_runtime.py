@@ -1,8 +1,41 @@
 """Signals request a stop; ROS contexts close only after callbacks have drained."""
 import signal
+import weakref
 import rclpy
+from rclpy.clock import JumpThreshold
+from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor, ExternalShutdownException
 from rclpy.signals import SignalHandlerOptions
+from tf2_ros import Buffer
+
+
+class PeerTransformBuffer(Buffer):
+    """Keep dynamic TF history within the current ROS clock epoch."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self._peer_clock = clock
+        reference = weakref.ref(self)
+
+        def reset(_jump):
+            buffer = reference()
+            if buffer is not None:
+                # Humble's Python listener does not clear on a clock jump.
+                # BufferCore preserves /tf_static. New dynamic samples are
+                # required before the normal pose freshness checks can pass.
+                buffer.clear()
+
+        self._jump_handler = clock.create_jump_callback(
+            JumpThreshold(min_forward=Duration(seconds=1), min_backward=Duration(seconds=-1),
+                          on_clock_change=True), post_callback=reset)
+
+    def set_transform(self, transform, authority):
+        # A delayed /tf packet stamped before a rollback may arrive after
+        # clear(). Do not let it push the whole dynamic cache into the future.
+        stamp = transform.header.stamp
+        if stamp.sec*1_000_000_000 + stamp.nanosec > self._peer_clock.now().nanoseconds + 500_000_000:
+            return
+        super().set_transform(transform, authority)
 
 
 class RosRuntime:

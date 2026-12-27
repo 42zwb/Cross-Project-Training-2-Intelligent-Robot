@@ -9,7 +9,8 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String
-from tf2_ros import Buffer, TransformListener, TransformException
+from tf2_ros import TransformListener, TransformException
+from .ros_runtime import PeerTransformBuffer
 from fleet_interfaces.msg import (PeerState, MappingState, CoordinationEvent,
                                    LocalAuthorization, MissionCommand)
 from fleet_mapping.registration import compose, inverse
@@ -92,7 +93,7 @@ class LocalSafety(Node):
         self.name, self.boot, self.session = self.cfg['robot_id'], self.cfg['boot_id'], self.cfg['session_id']
         self.radius, self.speed = self.cfg['robot_radius'], self.cfg['max_speed']
         self.inbox = PeerInbox(self, self.cfg)
-        self.buffer = Buffer()
+        self.buffer = PeerTransformBuffer(self.get_clock())
         self.listener = TransformListener(self.buffer, self)
         self.scan_data, self.odom_data, self.command_data = None, None, None
         self.progress = {}

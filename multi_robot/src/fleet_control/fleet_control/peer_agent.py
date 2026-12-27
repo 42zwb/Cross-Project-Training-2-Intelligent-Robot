@@ -22,7 +22,8 @@ from std_msgs.msg import String
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from cartographer_ros_msgs.srv import WriteState
-from tf2_ros import Buffer, TransformListener, TransformException
+from tf2_ros import TransformListener, TransformException
+from .ros_runtime import PeerTransformBuffer
 from fleet_interfaces.msg import (PeerState, MappingState, CoordinationEvent,
                                    MissionCommand, LocalAuthorization)
 from fleet_mapping.grid import valid_grid_message, save_map
@@ -70,7 +71,7 @@ class PeerAgent(Node):
         self.group = ReentrantCallbackGroup()
         self.lock = threading.RLock()
         self.closed = False
-        self.buffer = Buffer()
+        self.buffer = PeerTransformBuffer(self.get_clock())
         self.listener = TransformListener(self.buffer, self)
         self.voter = LeaseVoter(self.name, time.monotonic())
         self.grants, self.states_replay, self.events_replay = GrantTracker(), ReplayWindow(), ReplayWindow()
