@@ -9,6 +9,7 @@ from lifecycle_msgs.srv import GetState
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
+from std_srvs.srv import Empty
 from tf2_ros import Buffer, TransformListener
 from tf2_ros import TransformException
 
@@ -39,13 +40,13 @@ def make_initial_pose(x, y, yaw, *, xy_variance=0.25, yaw_variance=0.0685):
     return message
 
 
-def matches_initial_pose(pose, x, y, yaw, first_stamp_ns, now_ns):
-    """Accept only a fresh, finite pose consistent with the requested start."""
+def matches_initial_pose(pose, x, y, yaw, seed_time_ns, now_ns):
+    """Accept a matching, finite estimate from a scan after the seed was sent."""
     stamp = stamp_nanoseconds(pose.header.stamp)
     p, q = pose.pose.pose.position, pose.pose.pose.orientation
     values = (p.x, p.y, p.z, q.x, q.y, q.z, q.w, *pose.pose.covariance)
     norm = math.sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w)
-    if (pose.header.frame_id != 'map' or first_stamp_ns <= 0 or stamp < first_stamp_ns
+    if (pose.header.frame_id != 'map' or seed_time_ns <= 0 or stamp <= seed_time_ns
             or stamp > now_ns + 1_000_000_000 or now_ns - stamp > 2_000_000_000
             or not all(math.isfinite(value) for value in values)
             or any(pose.pose.covariance[index] < 0 for index in (0, 7, 14, 21, 28, 35))
@@ -84,13 +85,15 @@ def wait_for_initial_pose(node, publisher, message, pose, deadline):
         PoseWithCovarianceStamped, 'amcl_pose', on_amcl_pose,
         QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT))
     lifecycle = node.create_client(GetState, 'amcl/get_state')
+    nomotion_update = node.create_client(Empty, 'request_nomotion_update')
     buffer = Buffer()
     node.tf_listener = TransformListener(buffer, node)
     state_future = None
     active_checked_at = -math.inf
     next_state_check = 0.0
     next_seed = 0.0
-    seed_stamp_ns = 0
+    request_update_at = math.inf
+    seed_time_ns = 0
 
     while rclpy.ok() and time.monotonic() < deadline:
         wall_now = time.monotonic()
@@ -112,21 +115,29 @@ def wait_for_initial_pose(node, publisher, message, pose, deadline):
         now_ns = node.get_clock().now().nanoseconds
         if now_ns > 0 and wall_now - active_checked_at <= 2.0:
             confirmed = latest_amcl_pose is not None and matches_initial_pose(
-                latest_amcl_pose, *pose, seed_stamp_ns, now_ns)
+                latest_amcl_pose, *pose, seed_time_ns, now_ns)
             if confirmed:
                 transform = fresh_base_transform(buffer, 'map', now_ns)
                 if (transform is not None
-                        and stamp_nanoseconds(transform.header.stamp) >= seed_stamp_ns):
+                        and stamp_nanoseconds(transform.header.stamp) >= seed_time_ns):
                     return True
             elif wall_now >= next_seed and publisher.get_subscription_count() > 0:
                 odom = fresh_base_transform(buffer, 'odom', now_ns)
                 if odom is not None:
                     # Use an existing odometry stamp so AMCL can integrate from it.
                     message.header.stamp = odom.header.stamp
-                    seed_stamp_ns = stamp_nanoseconds(message.header.stamp)
+                    latest_amcl_pose = None
+                    # Confirmation must use a scan newer than the actual publication.
+                    seed_time_ns = node.get_clock().now().nanoseconds
                     publisher.publish(message)
                     # Each publication resets the particle filter. Give it time for a scan.
+                    request_update_at = wall_now + 0.5
                     next_seed = wall_now + 3.0
+            elif wall_now >= request_update_at:
+                # A stationary robot can need another scan after consuming an older one.
+                if nomotion_update.service_is_ready():
+                    nomotion_update.call_async(Empty.Request())
+                request_update_at = math.inf
         rclpy.spin_once(node, timeout_sec=min(0.1, max(0.0, deadline - time.monotonic())))
     return False
 

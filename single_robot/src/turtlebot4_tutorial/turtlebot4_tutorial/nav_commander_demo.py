@@ -11,6 +11,7 @@ from nav2_msgs.action import NavigateToPose
 from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
+from std_srvs.srv import Empty
 
 from .common import make_pose, normalize_namespace, parse_cli_args
 from .initial_pose_publisher import make_initial_pose, matches_initial_pose
@@ -45,6 +46,7 @@ def wait_for_relocalization(navigator, pose, deadline):
     message = make_initial_pose(*pose)
     publisher = navigator.initial_pose_pub
     next_seed = 0.0
+    request_update_at = math.inf
     seed_stamp_ns = 0
     confirmed = False
 
@@ -55,6 +57,7 @@ def wait_for_relocalization(navigator, pose, deadline):
 
     sub = navigator.create_subscription(
         PoseWithCovarianceStamped, 'amcl_pose', on_amcl_pose, qos_profile_sensor_data)
+    nomotion_update = navigator.create_client(Empty, 'request_nomotion_update')
     try:
         while rclpy.ok() and time.monotonic() < deadline:
             if confirmed:
@@ -66,10 +69,16 @@ def wait_for_relocalization(navigator, pose, deadline):
                 message.header.stamp = now.to_msg()
                 seed_stamp_ns = now.nanoseconds
                 publisher.publish(message)
+                request_update_at = wall_now + 0.5
                 next_seed = wall_now + 3.0
+            elif wall_now >= request_update_at:
+                if nomotion_update.service_is_ready():
+                    nomotion_update.call_async(Empty.Request())
+                request_update_at = math.inf
             rclpy.spin_once(navigator, timeout_sec=min(0.2, max(0.0, deadline - time.monotonic())))
         return False
     finally:
+        navigator.destroy_client(nomotion_update)
         navigator.destroy_subscription(sub)
 
 

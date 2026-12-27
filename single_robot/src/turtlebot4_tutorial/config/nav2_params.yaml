@@ -94,7 +94,7 @@ controller_server:
     # DWB parameters
     FollowPath:
       plugin: "dwb_core::DWBLocalPlanner"
-      debug_trajectory_details: True
+      debug_trajectory_details: False
       min_vel_x: 0.0
       min_vel_y: 0.0
       max_vel_x: 0.26
@@ -112,9 +112,9 @@ controller_server:
       decel_lim_y: 0.0
       decel_lim_theta: -3.2
       vx_samples: 20
-      vy_samples: 5
+      vy_samples: 1  # Differential drive has no lateral velocity.
       vtheta_samples: 20
-      sim_time: 1.7
+      sim_time: 1.2
       linear_granularity: 0.05
       angular_granularity: 0.025
       transform_tolerance: 0.2
@@ -133,7 +133,7 @@ controller_server:
       GoalDist.scale: 24.0
       RotateToGoal.scale: 32.0
       RotateToGoal.slowing_factor: 5.0
-      RotateToGoal.lookahead_time: -1.0
+      RotateToGoal.lookahead_time: 0.6
 
 local_costmap:
   local_costmap:
@@ -223,13 +223,13 @@ planner_server:
     planner_plugins: ["GridBased", "Smac2D"]
     GridBased:
       plugin: "nav2_navfn_planner/NavfnPlanner"
-      # Limit the fallback to a neighboring cell for goals on an occupied boundary.
-      tolerance: 0.05
+      # Allow a neighboring cell at 5-6 cm resolution, below the 10 cm goal radius.
+      tolerance: 0.07
       use_astar: false
       allow_unknown: true
     Smac2D:
       plugin: "nav2_smac_planner/SmacPlanner2D"
-      tolerance: 0.05
+      tolerance: 0.07
       downsample_costmap: false
       downsampling_factor: 1
       allow_unknown: true
