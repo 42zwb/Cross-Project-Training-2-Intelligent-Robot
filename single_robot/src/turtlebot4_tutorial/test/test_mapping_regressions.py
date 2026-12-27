@@ -107,6 +107,43 @@ def test_invalid_odometry_clears_recent_valid_pose(patrol):
     assert patrol.last_odom is None
 
 
+def test_no_rotation_on_laser_dropout_even_with_healthy_odometry(patrol, monkeypatch):
+    clock = [0.0]
+    commands = []
+    monkeypatch.setattr(mapping_patrol, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(patrol, 'publisher', SimpleNamespace(publish=commands.append))
+    odom = Odometry()
+    odom.pose.pose.orientation.w = 1.0
+    patrol.on_odom(odom)
+
+    def spin_once(node, *, timeout_sec):
+        clock[0] += timeout_sec
+        node.on_odom(odom)
+
+    monkeypatch.setattr(rclpy, 'spin_once', spin_once)
+    with pytest.raises(RuntimeError, match='雷达'):
+        patrol.run_segment(0.0, 0.5, math.pi)
+    assert commands and all(c.angular.z == c.linear.x == 0.0 for c in commands)
+
+
+def test_patrol_checks_capture_time_and_rebuilds_changed_front_sector(patrol):
+    scan = LaserScan()
+    scan.range_min, scan.range_max = 0.1, 12.0
+    scan.angle_min, scan.angle_increment = 0.0, math.tau / 40
+    scan.ranges = [2.0] * 39 + [0.2]
+    patrol.on_scan(scan)
+    assert patrol.scan_is_fresh(turning=True)
+    assert patrol.nearest_front == pytest.approx(0.2)
+    scan.angle_min = -math.pi
+    patrol.on_scan(scan)
+    assert patrol.nearest_front == pytest.approx(2.0)
+    scan.header.frame_id = 'laser'
+    scan.header.stamp.sec = 1
+    patrol.on_scan(scan)
+    assert not patrol.scan_is_fresh()
+    assert not patrol.scan_is_fresh(turning=True)
+
+
 def write_map(prefix, pixel, **metadata):
     image = prefix.with_name(prefix.name + '.pgm')
     Image.new('L', (2, 2), pixel).save(image)

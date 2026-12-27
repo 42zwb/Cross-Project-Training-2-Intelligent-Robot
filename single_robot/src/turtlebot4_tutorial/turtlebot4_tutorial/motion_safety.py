@@ -52,6 +52,17 @@ def stamp_is_fresh(stamp, now_ns, max_age=0.8, future_tolerance=0.5):
     )
 
 
+def scan_is_current(header, received_at, now, ros_now_ns, timeout):
+    """Check both transport age and capture time, even when simulation is paused."""
+    if (not valid_timeout(timeout) or received_at is None
+            or not 0.0 <= now - received_at <= timeout):
+        return False
+    if not header.frame_id and header.stamp.sec == header.stamp.nanosec == 0:
+        # Preserve the legacy frame-less and unstamped scan path.
+        return True
+    return stamp_is_fresh(header.stamp, ros_now_ns, timeout)
+
+
 def beam_is_observed(value, scan):
     """Return True for a measured or positive-infinity no-return beam."""
     if math.isinf(value) and value > 0:

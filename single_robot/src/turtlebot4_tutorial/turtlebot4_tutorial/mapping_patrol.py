@@ -11,6 +11,7 @@ from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformListener
 
+from .motion_safety import scan_is_current, scan_is_valid
 from .pose_feedback import fresh_base_transform, stamp_nanoseconds
 
 
@@ -63,6 +64,9 @@ class MappingPatrol(Node):
         self.create_subscription(Odometry, 'odom', self.on_odom, 1)
         self.nearest_front = math.inf
         self.has_front_measurement = False
+        self.valid_turn_scan = False
+        self.scan_header = None
+        self.scan_layout = None
         self.last_scan = None
         self.odom_pose = None
         self.last_odom = None
@@ -97,22 +101,33 @@ class MappingPatrol(Node):
         self.last_odom = time.monotonic()
 
     def on_scan(self, scan):
+        self.scan_header = scan.header
+        self.valid_turn_scan = scan_is_valid(scan)
+        layout = len(scan.ranges), scan.angle_min, scan.angle_increment
+        if layout != self.scan_layout:
+            self.scan_layout = layout
+            self.front_indices = ()
+            if (0 < layout[0] <= 100_000 and math.isfinite(scan.angle_min)
+                    and 0.0 < abs(scan.angle_increment) <= math.tau):
+                self.front_indices = tuple(
+                    i for i in range(layout[0])
+                    if abs(math.remainder(scan.angle_min + i * scan.angle_increment,
+                                          math.tau)) < 0.35)
         self.nearest_front = min((
-            distance for index, distance in enumerate(scan.ranges)
-            if abs(scan.angle_min + index * scan.angle_increment) < 0.35
-            and math.isfinite(distance) and scan.range_min <= distance <= scan.range_max
+            distance for index in self.front_indices
+            if math.isfinite(distance := scan.ranges[index])
+            and scan.range_min <= distance <= scan.range_max
         ), default=math.inf)
-        self.has_front_measurement = math.isfinite(self.nearest_front)
+        self.has_front_measurement = (math.isfinite(self.nearest_front)
+                                      and 0.0 <= scan.range_min < scan.range_max < math.inf)
         self.last_scan = time.monotonic()
 
-    def scan_is_fresh(self):
+    def scan_is_fresh(self, *, turning=False):
         timeout = float(self.get_parameter('scan_timeout').value)
-        if not math.isfinite(timeout):
-            return False
-        timeout = max(timeout, 0.0)
-        return (self.has_front_measurement
-                and self.last_scan is not None
-                and time.monotonic() - self.last_scan <= timeout)
+        valid = self.valid_turn_scan if turning else self.has_front_measurement
+        return valid and scan_is_current(
+            self.scan_header, self.last_scan, time.monotonic(),
+            self.get_clock().now().nanoseconds, timeout)
 
     def run_segment(self, linear, angular, duration):
         target_distance = abs(linear) * duration
@@ -161,10 +176,9 @@ class MappingPatrol(Node):
                     turned = progress.update(yaw, self.map_heading()) * math.copysign(1.0, angular)
                     if turned >= target_turn:
                         break
-                if linear > 0.0 and (
-                        not self.scan_is_fresh()
-                        or not self.nearest_front > float(
-                            self.get_parameter('stop_distance').value)):
+                if (not self.scan_is_fresh(turning=linear == 0.0)
+                        or (linear > 0.0 and not self.nearest_front > float(
+                            self.get_parameter('stop_distance').value))):
                     if blocked_since is None:
                         blocked_since = now
                     self.publisher.publish(Twist())
@@ -172,7 +186,7 @@ class MappingPatrol(Node):
                         raise RuntimeError(
                             '雷达数据缺失或前方受阻超过 3 秒，建图巡航已停止。')
                     self.get_logger().warning(
-                        '雷达无新数据或前方距离过近，暂停直行。',
+                        '雷达无新数据或前方距离过近，暂停建图巡航。',
                         throttle_duration_sec=1.0)
                 else:
                     blocked_since = None

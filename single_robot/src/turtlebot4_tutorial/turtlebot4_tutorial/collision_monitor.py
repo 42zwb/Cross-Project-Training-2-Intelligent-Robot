@@ -17,9 +17,9 @@ from .motion_safety import (
     finite_twist,
     planar_twist,
     scan_geometry,
+    scan_is_current,
     scan_is_valid,
     stamp_is_fresh,
-    valid_timeout,
 )
 
 
@@ -97,17 +97,9 @@ class CollisionMonitor(Node):
     def scan_is_fresh(self):
         """Return True only for a fresh and structurally valid scan."""
         timeout = float(self.get_parameter('scan_timeout').value)
-        if (not valid_timeout(timeout) or not self.scan_valid
-                or self.last_scan is None
-                or time.monotonic() - self.last_scan > timeout):
-            return False
-        header = self.scan_message.header
-        if not header.frame_id and header.stamp.sec == header.stamp.nanosec == 0:
-            # Preserve the legacy frame-less and unstamped scan path.
-            return True
-        return stamp_is_fresh(
-            header.stamp, self.get_clock().now().nanoseconds, timeout,
-        )
+        return self.scan_valid and scan_is_current(
+            self.scan_message.header, self.last_scan, time.monotonic(),
+            self.get_clock().now().nanoseconds, timeout)
 
     def _scan_transform(self, scan):
         base_frame = self.get_parameter('base_frame').value
