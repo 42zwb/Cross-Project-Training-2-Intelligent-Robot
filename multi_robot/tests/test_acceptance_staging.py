@@ -17,7 +17,7 @@ from fleet_control.peer_protocol import MEMBERS
 from fleet_mapping.registration import compose, dynamic_fusion
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
-from peer_acceptance_staging import staging_plan
+from peer_acceptance_staging import staging_plan, route_vetoed
 
 
 def captured():
@@ -39,6 +39,37 @@ def open_space():
     seeds = {n: [i*5., 0., 0.] for i, n in enumerate(MEMBERS)}
     poses = {n: [i*5.+.5, 0., 0.] for i, n in enumerate(MEMBERS)}
     return grids, poses, seeds
+
+
+def test_only_an_explicit_owner_route_veto_can_start_a_new_plan():
+    reason = '巡逻航点未知、受阻或不可达'
+    response = dict(success=False, message=reason, results={'robot1': dict(accepted=False, reason=reason)})
+    assert route_vetoed(response, 'robot1')
+    assert not route_vetoed(response, 'robot2')
+    assert not route_vetoed(dict(response, success=True), 'robot1')
+    assert not route_vetoed(dict(response, message='timeout'), 'robot1')
+    assert not route_vetoed(dict(response, results={}), 'robot1')
+    response['results']['robot1']['accepted'] = True
+    assert not route_vetoed(response, 'robot1')
+
+
+def test_replan_avoids_vetoed_area_and_revalidates_all_three_legs():
+    grids, poses, seeds = open_space()
+    original = dict(staging_plan(grids, poses, seeds))
+    name = 'robot1'
+    veto = (name, original[name])
+    plan = staging_plan(grids, poses, seeds, rejected=veto)
+    assert set(dict(plan)) == set(MEMBERS) and len(plan) == 3
+    assert math.dist(dict(plan)[name][:2], veto[1][:2]) >= .25
+    assert staging_plan(grids, poses, seeds, radius=.2, rejected=veto) is None
+    reached = {}
+    for owner, target in plan:
+        grid = grids[owner]
+        others = [p for n, p in poses.items() if n != owner]
+        assert grid.astar(poses[owner], target, grid.allowed(others=others, other_clearance=.9))
+        assert math.dist(target[:2], seeds[owner][:2]) <= .75
+        assert all(math.dist(target[:2], p[:2]) >= 3 for p in reached.values())
+        poses[owner] = reached[owner] = target
 
 
 def verified_plan(grids, poses, seeds):

@@ -6,7 +6,16 @@ from scipy import ndimage
 from fleet_control.peer_protocol import MEMBERS, finite_pose
 
 
-def staging_plan(grids, poses, seeds, *, radius=.75, separation=3., peer_clearance=.9):
+def route_vetoed(result, owner):
+    """Only an explicit route veto by the required owner permits replanning."""
+    reply = result.get('results', {}).get(owner, {})
+    return (result.get('success') is False and reply.get('accepted') is False
+            and reply.get('reason') == '巡逻航点未知、受阻或不可达'
+            and result.get('message') == reply['reason'])
+
+
+def staging_plan(grids, poses, seeds, *, radius=.75, separation=3., peer_clearance=.9,
+                 rejected=None):
     """Return a safe ordered list of three owner/goal pairs, or no plan.
 
     Seeds remain unchanged. Every goal and route uses its executing owner's
@@ -28,6 +37,9 @@ def staging_plan(grids, poses, seeds, *, radius=.75, separation=3., peer_clearan
         cell = grid.cell(seed)
         if grid.inside(cell) and endpoints[cell]:
             points.insert(0, list(seed))
+        if rejected and owner == rejected[0]:
+            # Never resend an endpoint vetoed by the on-board path checker.
+            points = [p for p in points if math.dist(p[:2], rejected[1][:2]) >= .25]
         if not points:
             return None
         candidates[owner] = points
