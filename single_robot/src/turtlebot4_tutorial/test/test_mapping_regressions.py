@@ -15,6 +15,31 @@ from turtlebot4_tutorial import map_saver, mapping_patrol
 from turtlebot4_tutorial.map_tools import validate_map
 
 
+def test_turn_tracks_slip_across_wrap_without_double_counting_repeated_tf():
+    turn = mapping_patrol.TurnProgress()
+    assert turn.update(3.10, (1, 3.10)) == 0
+    assert turn.update(3.13, (1, 3.10)) == pytest.approx(0.03)
+    assert turn.update(3.2 - math.tau, (100000001, 3.19 - math.tau)) == pytest.approx(0.09)
+    assert turn.update(3.3 - math.tau, None) == pytest.approx(0.19)
+    assert turn.update(3.4 - math.tau, (300000001, -1.0)) == pytest.approx(0.29)
+
+
+def test_turn_rejects_jump_clock_reset_and_caps_false_correction():
+    turn = mapping_patrol.TurnProgress()
+    turn.update(0.0, (10, 0.0))
+    assert turn.update(-0.1, (100000010, 1.0)) == pytest.approx(-0.1)
+    assert turn.update(-0.2, (10, 1.0)) == pytest.approx(-0.2)
+    assert turn.update(-0.3, (100000010, 1.0)) == pytest.approx(-0.255)
+    assert turn.update(-0.4, (900000010, 1.0)) == pytest.approx(-0.355)
+
+
+def test_turn_without_slam_keeps_full_odom_revolution():
+    turn = mapping_patrol.TurnProgress()
+    for step in range(65):
+        yaw = math.remainder(math.tau * step / 64, math.tau)
+        assert turn.update(yaw, None) == pytest.approx(math.tau * step / 64)
+
+
 @pytest.fixture
 def patrol():
     rclpy.init()

@@ -8,22 +8,17 @@ from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from rclpy.time import Time
 from std_srvs.srv import Empty
 from tf2_ros import Buffer, TransformListener
-from tf2_ros import TransformException
 
 from .common import parse_cli_args
+from .pose_feedback import fresh_base_transform, stamp_nanoseconds
 
 
 def create_initial_pose_publisher(node):
     """Create an AMCL-compatible publisher for the initial pose topic."""
     qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
     return node.create_publisher(PoseWithCovarianceStamped, 'initialpose', qos)
-
-
-def stamp_nanoseconds(stamp):
-    return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
 def make_initial_pose(x, y, yaw, *, xy_variance=0.25, yaw_variance=0.0685):
@@ -56,21 +51,6 @@ def matches_initial_pose(pose, x, y, yaw, seed_time_ns, now_ns):
                             1 - 2 * (q.y*q.y + q.z*q.z))
     yaw_error = abs(math.atan2(math.sin(actual_yaw - yaw), math.cos(actual_yaw - yaw)))
     return math.hypot(p.x - x, p.y - y) <= 1.0 and yaw_error <= 0.8
-
-
-def fresh_base_transform(buffer, frame, now_ns):
-    """Return a current, finite transform from the given frame to base_link."""
-    try:
-        transform = buffer.lookup_transform(frame, 'base_link', Time())
-    except TransformException:
-        return None
-    stamp_ns = stamp_nanoseconds(transform.header.stamp)
-    t, q = transform.transform.translation, transform.transform.rotation
-    if (stamp_ns <= 0 or not now_ns - 500_000_000 <= stamp_ns <= now_ns + 100_000_000
-            or not all(math.isfinite(value) for value in (t.x, t.y, t.z, q.x, q.y, q.z, q.w))
-            or not 0.99 <= math.hypot(q.x, q.y, q.z, q.w) <= 1.01):
-        return None
-    return transform
 
 
 def wait_for_initial_pose(node, publisher, message, pose, deadline):

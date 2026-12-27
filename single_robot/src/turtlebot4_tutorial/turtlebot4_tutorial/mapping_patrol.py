@@ -9,6 +9,40 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import LaserScan
+from tf2_ros import Buffer, TransformListener
+
+from .pose_feedback import fresh_base_transform, stamp_nanoseconds
+
+
+class TurnProgress:
+    """Unwrap wheel yaw and correct slip between consecutive usable SLAM poses."""
+
+    def __init__(self):
+        self.last_yaw = None
+        self.anchor = None
+        self.wheel = 0.0
+        self.correction = 0.0
+
+    def update(self, yaw, map_sample):
+        if self.last_yaw is not None:
+            self.wheel += math.remainder(yaw - self.last_yaw, math.tau)
+        self.last_yaw = yaw
+        if map_sample is None:
+            self.anchor = None
+        else:
+            stamp, heading = map_sample
+            if self.anchor is not None:
+                prev_stamp, prev_heading, prev_wheel = self.anchor
+                if stamp == prev_stamp:
+                    return self.wheel + self.correction
+                delta = math.remainder(heading - prev_heading, math.tau)
+                slip = delta - (self.wheel - prev_wheel)
+                # A loop closure or a clock reset must not count as physical rotation.
+                if 0 < stamp - prev_stamp <= 500_000_000 and abs(slip) <= 0.12:
+                    limit = 0.15 * abs(self.wheel)
+                    self.correction = min(limit, max(-limit, self.correction + slip))
+            self.anchor = stamp, heading, self.wheel
+        return self.wheel + self.correction
 
 
 class MappingPatrol(Node):
@@ -32,6 +66,17 @@ class MappingPatrol(Node):
         self.last_scan = None
         self.odom_pose = None
         self.last_odom = None
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+    def map_heading(self):
+        transform = fresh_base_transform(
+            self.tf_buffer, 'map', self.get_clock().now().nanoseconds)
+        if transform is None:
+            return None
+        q = transform.transform.rotation
+        yaw = math.atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
+        return stamp_nanoseconds(transform.header.stamp), yaw
 
     def on_odom(self, message):
         position = message.pose.pose.position
@@ -81,7 +126,7 @@ class MappingPatrol(Node):
         deadline = started_at + max_duration
         next_cycle = started_at
         start_pose = None
-        last_yaw = None
+        progress = TurnProgress()
         turned = 0.0
         blocked_since = None
         try:
@@ -103,7 +148,7 @@ class MappingPatrol(Node):
                 x, y, yaw = self.odom_pose
                 if start_pose is None:
                     start_pose = self.odom_pose
-                elif target_distance > 0.0:
+                if target_distance > 0.0:
                     dx = x - start_pose[0]
                     dy = y - start_pose[1]
                     direction = math.copysign(1.0, linear)
@@ -112,15 +157,10 @@ class MappingPatrol(Node):
                         + dy * math.sin(start_pose[2]))
                     if forward >= target_distance:
                         break
-                elif target_turn > 0.0 and last_yaw is not None:
-                    delta = math.atan2(
-                        math.sin(yaw - last_yaw),
-                        math.cos(yaw - last_yaw))
-                    turned = max(
-                        0.0, turned + delta * math.copysign(1.0, angular))
+                elif target_turn > 0.0:
+                    turned = progress.update(yaw, self.map_heading()) * math.copysign(1.0, angular)
                     if turned >= target_turn:
                         break
-                last_yaw = yaw
                 if linear > 0.0 and (
                         not self.scan_is_fresh()
                         or not self.nearest_front > float(
@@ -138,7 +178,8 @@ class MappingPatrol(Node):
                     blocked_since = None
                     command = Twist()
                     command.linear.x = linear
-                    command.angular.z = angular
+                    remaining_speed = max(0.12, 2.0 * (target_turn - turned))
+                    command.angular.z = math.copysign(min(abs(angular), remaining_speed), angular)
                     self.publisher.publish(command)
             else:
                 raise RuntimeError('ROS 已关闭，建图巡航未完成。')
@@ -147,7 +188,7 @@ class MappingPatrol(Node):
                 self.publisher.publish(Twist())
 
     def run(self):
-        # 按里程计转一周并走一个约 0.9 m 的方形；受阻则停车退出。
+        # 先转一周，再走边长约 0.9 m 的方形。转弯时以可用的 SLAM 朝向修正轮滑。
         linear = abs(float(self.get_parameter('linear_speed').value))
         angular = abs(float(self.get_parameter('angular_speed').value))
         side_length = abs(float(self.get_parameter('side_length').value))
