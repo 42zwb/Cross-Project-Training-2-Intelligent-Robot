@@ -68,11 +68,50 @@ def full_arena_coverage(data, resolution, origin, world_from_team, arena, obstac
                 denominator='complete_physical_arena', arena=list(arena))
 
 
+def _iter_rows(path):
+    with Path(path).open() as stream:
+        for physical_line in stream:
+            # Keep the original splitlines() semantics within each streamed line.
+            for line in physical_line.splitlines(keepends=True):
+                # A recorder may still be writing its final line.
+                if line.endswith('\n') and line.strip():
+                    yield json.loads(line)
+
+
 def rows(path):
-    lines = Path(path).read_text().splitlines(keepends=True)
-    # A recorder may currently be writing its final line. A malformed completed
-    # line is still an error; only an unfinished EOF record is omitted.
-    return [json.loads(line) for line in lines if line.strip() and line.endswith('\n')]
+    return list(_iter_rows(path))
+
+
+def _select_fields(value, fields):
+    if isinstance(value, dict):
+        return {key: value[key] for key in fields if key in value}
+    return value
+
+
+def _evaluation_observation(sample):
+    # Long recordings repeat paths and diagnostics on every poll. Retain the
+    # fields used by this module, with both clocks and all robot identities.
+    sample = _select_fields(sample, (
+        'sim_time', 'steady_time', 'coordinate_frame', 'mode', 'team_ready',
+        'region_enabled', 'region_seeds', 'regions', 'formation_slots',
+        'formation_assignment', 'mapping', 'robots',
+    ))
+    if not isinstance(sample, dict):
+        return sample
+    if 'mapping' in sample:
+        sample['mapping'] = _select_fields(sample['mapping'], ('anchor_id', 'anchor_boot', 'aligned'))
+    robots = sample.get('robots')
+    if isinstance(robots, dict):
+        sample['robots'] = {}
+        for name, robot in robots.items():
+            robot = _select_fields(robot, (
+                'boot_id', 'map_epoch', 'pose', 'pose_sim_time', 'pose_steady_time',
+                'ready', 'aligned', 'frame_epoch', 'mission_id', 'goal', 'safety',
+            ))
+            if isinstance(robot, dict) and 'safety' in robot:
+                robot['safety'] = _select_fields(robot['safety'], ('v', 'w'))
+            sample['robots'][name] = robot
+    return sample
 
 
 def identified_formation(slots):
@@ -451,7 +490,8 @@ def evaluate(run, map_path=None, output=None):
     cfg = yaml.safe_load((run/'assets/fleet.yaml').read_text())
     gt = yaml.safe_load((run/'assets/ground_truth.yaml').read_text())
     path = run/'peer-observations.jsonl'
-    telemetry = rows(path if path.exists() else run/'telemetry.jsonl')
+    telemetry = [_evaluation_observation(sample)
+                 for sample in _iter_rows(path if path.exists() else run/'telemetry.jsonl')]
     truth = rows(run/'truth.jsonl')
     if not telemetry or not truth:
         raise ValueError('缺少遥测或独立真值样本')
