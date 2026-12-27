@@ -1,6 +1,7 @@
 """A robot's task state machine and peer voter; never drives an actuator."""
 from concurrent.futures import ThreadPoolExecutor
 import copy
+from dataclasses import dataclass
 import math
 from pathlib import Path
 import threading
@@ -45,6 +46,17 @@ FORMATION_LOCALIZATION_SETTLE_SECONDS = 1.2
 FORMATION_HEADING_CORRECTION_LIMIT = 2
 FORMATION_HEADING_CORRECTION_TIMEOUT = 30.
 FORMATION_ODOMETRY_TURN_TOLERANCE = math.radians(2.)
+NAV_GOAL_TERMINAL_TIMEOUT = 5.
+NAV_GOAL_SUCCEEDED = 4
+NAV_GOAL_TERMINAL_STATES = (NAV_GOAL_SUCCEEDED, 5, 6)  # SUCCEEDED, CANCELED, ABORTED
+
+
+@dataclass
+class RetiringGoal:
+    generation: int
+    deadline: float
+    result_failed: bool = False
+    cancel_failed: bool = False
 
 
 class PeerAgent(Node):
@@ -79,6 +91,7 @@ class PeerAgent(Node):
         self.mode, self.message, self.estop = 'BOOTSTRAP', '等待本车 SLAM、传感器和导航', False
         self.team_initialized = False
         self.work, self.goal_handle, self.goal_sending, self.goal_generation = None, None, False, 0
+        self.goal_cancellation = None
         self.cancel_dispatch_failed = False
         self.request_id, self.request_sequence, self.resource, self.release_pending = '', 0, '', None
         self.stopped_since = None
@@ -591,26 +604,36 @@ class PeerAgent(Node):
             self.patrol_dwell_until = 0.
             self.message = '执行航点巡逻'
 
-    def _cancel_goal_handle(self, handle):
+    def _fault_goal_cancellation(self, reason):
+        if self.cancel_dispatch_failed:
+            return
+        self.cancel_dispatch_failed = True
+        self.nav_ready = False
+        self.mode, self.message = 'FAULT', '旧 Nav2 目标的终态未确认，保持停车'
+        self.record('goal_cancel_unconfirmed', reason=reason)
+
+    def _check_goal_cancellation(self, now):
+        if self.goal_cancellation and now >= self.goal_cancellation.deadline:
+            self._fault_goal_cancellation('timeout')
+
+    def _cancel_goal_handle(self, handle, retiring):
         def failed(error):
-            # An unconfirmed old goal may still be publishing anonymous Twist
-            # commands. Do not issue another motion authorization in this boot.
-            self.cancel_dispatch_failed = True
-            self.nav_ready = False
-            self.mode, self.message = 'FAULT', 'Nav2 取消未得到确认，保持停车'
+            retiring.cancel_failed = True
             self.record('goal_action_error', stage='cancel', error=str(error))
+            if retiring.result_failed:
+                self._fault_goal_cancellation('transport')
 
         def cancelled(future):
             with self.lock:
-                if self.closed:
+                if self.closed or self.goal_cancellation is not retiring:
                     return
                 try:
                     response = future.result()
                 except Exception as error:
                     failed(error)
                     return
-                if response is not None and response.return_code == response.ERROR_REJECTED:
-                    failed('Nav2 rejected goal cancellation')
+                if response is not None and response.return_code == response.ERROR_GOAL_TERMINATED:
+                    self.goal_cancellation = None
 
         try:
             future = handle.cancel_goal_async()
@@ -620,9 +643,15 @@ class PeerAgent(Node):
             if future is not None:
                 future.add_done_callback(cancelled)
 
-    def cancel(self):
-        self.goal_generation += 1
+    def cancel(self, *, result_failed=False):
+        generation = self.goal_generation
         handle = self.goal_handle
+        # Nav2 Twist messages carry no goal ID. Fence motion until the old
+        # accepted or still-pending goal can no longer produce commands.
+        if handle or self.goal_sending:
+            self.goal_cancellation = RetiringGoal(generation, time.monotonic()+NAV_GOAL_TERMINAL_TIMEOUT,
+                                                  result_failed=result_failed)
+        self.goal_generation += 1
         self.goal_handle, self.goal_sending, self.work = None, False, None
         self.bid = None
         if self.request_id:
@@ -630,7 +659,7 @@ class PeerAgent(Node):
         self.request_id, self.resource = '', ''
         self.plan_points = []
         if handle:
-            self._cancel_goal_handle(handle)
+            self._cancel_goal_handle(handle, self.goal_cancellation)
 
     def stopped(self, now):
         valid = (self.odom_data and now-self.odom_data[0] < .8 and valid_odom(self.odom_data[1])
@@ -639,7 +668,7 @@ class PeerAgent(Node):
         self.stopped_since = (self.stopped_since or now) if valid else None
         return self.stopped_since is not None and now-self.stopped_since > .6
 
-    def finish_work(self, success):
+    def finish_work(self, success, *, result_failed=False):
         work = self.work
         if work:
             if success:
@@ -659,10 +688,10 @@ class PeerAgent(Node):
             if work.get('heading_correction'):
                 self.record('formation_heading_correction_result', success=success,
                             attempt=self.formation_heading_corrections)
-        self.cancel()
+        self.cancel(result_failed=result_failed)
 
     def send_goal(self):
-        if (self.cancel_dispatch_failed or self.goal_sending or self.goal_handle
+        if (self.cancel_dispatch_failed or self.goal_cancellation or self.goal_sending or self.goal_handle
                 or not self.work or not self.action.server_is_ready()):
             return
         generation, mission = self.goal_generation, self.mission_id
@@ -682,45 +711,75 @@ class PeerAgent(Node):
             self.finish_work(False)
             return
 
-        def accepted(f):
-            with self.lock:
-                current = generation == self.goal_generation and mission == self.mission_id and self.work is work
-                try:
-                    handle = f.result()
-                except Exception as error:
-                    if current:
-                        self.record('goal_action_error', stage='goal_response', error=str(error))
-                    handle = None
-                if not current:
-                    if handle and handle.accepted:
-                        self._cancel_goal_handle(handle)
-                    return
-                self.goal_sending = False
-                if not handle or not handle.accepted:
-                    self.finish_work(False)
-                    return
-                self.goal_handle = handle
-                work['navigation_started'] = time.monotonic()
-                try:
-                    result_future = handle.get_result_async()
-                except Exception as error:
-                    self.record('goal_action_error', stage='result_request', error=str(error))
-                    self.finish_work(False)
+        def current_goal():
+            return generation == self.goal_generation and mission == self.mission_id and self.work is work
+
+        def retiring_goal():
+            retiring = self.goal_cancellation
+            return retiring if retiring and retiring.generation == generation else None
+
+        def handle_result(result, stage, error=None):
+            current, retiring = current_goal(), retiring_goal()
+            if self.closed or not (current or retiring):
+                return
+            if error is not None:
+                self.record('goal_action_error', stage=stage, error=str(error))
+            if result is not None and result.status in NAV_GOAL_TERMINAL_STATES:
+                if current:
+                    self.goal_handle = None
+                    self.finish_work(result.status == NAV_GOAL_SUCCEEDED)
                 else:
-                    result_future.add_done_callback(completed)
+                    self.goal_cancellation = None
+            elif current:
+                self.finish_work(False, result_failed=error is not None)
+            elif error is not None:
+                retiring.result_failed = True
+                if retiring.cancel_failed:
+                    self._fault_goal_cancellation('transport')
 
         def completed(f):
             with self.lock:
-                if generation == self.goal_generation and mission == self.mission_id and self.work is work:
-                    try:
-                        result = f.result()
-                    except Exception as error:
-                        self.record('goal_action_error', stage='result', error=str(error))
-                        result = None
-                    if result is not None and result.status in (4, 5, 6):
-                        # The action server reports a terminal GoalStatus.
-                        self.goal_handle = None
-                    self.finish_work(result is not None and result.status == 4)
+                try:
+                    result = f.result()
+                except Exception as error:
+                    handle_result(None, 'result', error)
+                else:
+                    handle_result(result, 'result')
+
+        def accepted(f):
+            with self.lock:
+                current, retiring = current_goal(), retiring_goal()
+                if not (current or retiring):
+                    return
+                try:
+                    handle = f.result()
+                except Exception as error:
+                    self.record('goal_action_error', stage='goal_response', error=str(error))
+                    handle = None
+                if handle is None:
+                    if current:
+                        self.finish_work(False)
+                    return
+                if current:
+                    self.goal_sending = False
+                    if not handle.accepted:
+                        self.finish_work(False)
+                        return
+                    self.goal_handle = handle
+                    work['navigation_started'] = time.monotonic()
+                elif handle.accepted:
+                    self._cancel_goal_handle(handle, retiring)
+                else:
+                    self.goal_cancellation = None
+                    return
+                if self.closed or not (current or self.goal_cancellation is retiring):
+                    return
+                try:
+                    result_future = handle.get_result_async()
+                except Exception as error:
+                    handle_result(None, 'result_request', error)
+                else:
+                    result_future.add_done_callback(completed)
 
         self.record('goal_sent', kind=work['kind'], target=target)
         future.add_done_callback(accepted)
@@ -945,6 +1004,7 @@ class PeerAgent(Node):
     def tick(self):
         with self.lock:
             now = time.monotonic()
+            self._check_goal_cancellation(now)
             self.pose_sim_time, self.pose_steady_time = None, None
             try:
                 tf = self.buffer.lookup_transform(self.frame, self.name+'/base_link', rclpy.time.Time())
@@ -1036,7 +1096,7 @@ class PeerAgent(Node):
                 if len(fresh_voters) >= needed and owners <= fresh_voters:
                     self.commit(self.pending_mission)
             stopped = self.stopped(now)
-            if self.release_pending and stopped:
+            if self.release_pending and stopped and not self.goal_cancellation:
                 request, resource, mission = self.release_pending
                 self.emit(CoordinationEvent.RELEASE, mission=mission, request=request, resource=resource, stopped=True)
                 self.release_pending = None
@@ -1123,7 +1183,8 @@ class PeerAgent(Node):
                 self.finish_work(False)
             if self.work and self.work.get('heading_correction'):
                 self.work['turn_rate'] = 0.
-            if self.work and not self.estop and self.local_ready and self.nav_ready and self.motion_turn(now):
+            if (self.work and not self.estop and self.local_ready and self.nav_ready
+                    and not self.goal_cancellation and self.motion_turn(now)):
                 self.request_sequence += 1
                 sent = time.monotonic_ns()
                 self.grants.requested(self.request_id, self.mission_id, self.resource,
@@ -1366,7 +1427,9 @@ class PeerAgent(Node):
         msg.session_id, msg.robot_id, msg.boot_id = self.session, self.name, self.boot
         msg.sequence, msg.mission_id, msg.request_id = self.auth_sequence, self.mission_id, self.request_id
         msg.resource, msg.frame_epoch = self.resource, self.mapping[1].frame_epoch if self.mapping else ''
-        msg.enabled, msg.estop = bool(self.work and self.local_ready and self.nav_ready), self.estop
+        msg.enabled = bool(self.work and self.local_ready and self.nav_ready
+                           and not self.goal_cancellation and not self.cancel_dispatch_failed)
+        msg.estop = self.estop
         msg.bootstrap = bool(self.work and self.work.get('bootstrap'))
         msg.maximum_speed = .08 if msg.bootstrap else self.cfg['max_speed']
         limits = self.limits()

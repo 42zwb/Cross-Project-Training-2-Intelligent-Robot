@@ -3,11 +3,14 @@ import threading
 import time
 from types import SimpleNamespace
 
+from action_msgs.msg import GoalStatus
+from action_msgs.srv import CancelGoal
 from fleet_interfaces.msg import CoordinationEvent, MissionCommand
 
 from fleet_control.peer_agent import PeerAgent
 from fleet_control.peer_common import dumps
 from fleet_control.peer_protocol import LeaseVoter, ReplayWindow
+from test_peer_navigation_callbacks import agent_with_action
 
 
 def test_retry_rechecks_and_can_withdraw_local_approval():
@@ -90,20 +93,81 @@ def test_release_is_bound_to_the_senders_boot():
     assert agent.voter.reservations['team_motion'].boot == 'old'
 
 
-def test_async_cancel_error_latches_the_same_fault_as_failed_dispatch():
-    future = Future()
-    handle = SimpleNamespace(cancel_goal_async=lambda: future)
-    events = []
-    agent = SimpleNamespace(lock=threading.RLock(), closed=False, mode='IDLE', nav_ready=True,
-                            cancel_dispatch_failed=False,
-                            record=lambda event, **fields: events.append((event, fields)))
+def cancelling_agent():
+    initial, result, cancel, replacement = Future(), Future(), Future(), Future()
+    agent, events = agent_with_action(initial, replacement)
+    agent.mode = 'EXPLORING'
+    agent.session, agent.name, agent.boot = 'session', 'robot1', 'boot-a'
+    agent.auth_sequence, agent.local_ready, agent.estop, agent.mapping = 0, True, False, None
+    agent.limits = lambda: {}
+    agent.cfg = {'max_speed': .18}
+    published = []
+    agent.authpub = SimpleNamespace(publish=published.append)
+    agent.request_id, agent.resource = 'old-lease', 'team_motion'
+    PeerAgent.send_goal(agent)
+    initial.set_result(SimpleNamespace(accepted=True, get_result_async=lambda: result,
+                                       cancel_goal_async=lambda: cancel))
+    agent.cancel()
+    agent.mission_id, agent.request_id, agent.resource = 'new-mission', 'new-lease', 'team_motion'
+    agent.work = {'target': (2., 3., 0.), 'kind': 'explore'}
+    return agent, result, cancel, published, events
 
-    PeerAgent._cancel_goal_handle(agent, handle)
-    future.set_exception(RuntimeError('cancel transport closed asynchronously'))
 
-    assert agent.mode == 'FAULT' and not agent.nav_ready and agent.cancel_dispatch_failed
-    assert events == [('goal_action_error', {'stage': 'cancel',
-                    'error': 'cancel transport closed asynchronously'})]
+def test_nav2_can_reject_cancellation_as_success_result_crosses_in_flight():
+    agent, result, cancel, published, events = cancelling_agent()
+    replacement = agent.work
+    cancel.set_result(CancelGoal.Response(return_code=CancelGoal.Response.ERROR_REJECTED))
+
+    PeerAgent.send_goal(agent)
+    PeerAgent.publish_authorization(agent)
+    assert not agent.goal_sending and not published[-1].enabled and not agent.cancel_dispatch_failed
+
+    result.set_result(SimpleNamespace(status=GoalStatus.STATUS_SUCCEEDED))
+    assert agent.work is replacement and agent.visits == [] and agent.goal_cancellation is None
+    PeerAgent.send_goal(agent)
+    PeerAgent.publish_authorization(agent)
+    assert agent.goal_sending and published[-1].enabled
+    assert [event for event, _ in events] == ['goal_sent', 'goal_sent']
+
+
+def test_cancel_transport_exception_leaves_time_for_the_goal_result():
+    agent, result, cancel, _, _ = cancelling_agent()
+    cancel.set_exception(RuntimeError('cancel transport closed asynchronously'))
+    assert agent.goal_cancellation is not None and not agent.cancel_dispatch_failed
+    result.set_result(SimpleNamespace(status=GoalStatus.STATUS_ABORTED))
+    assert agent.goal_cancellation is None and not agent.cancel_dispatch_failed
+
+
+def test_cancel_acknowledgement_waits_for_result_unless_nav2_confirms_termination():
+    waiting, result, cancel, _, _ = cancelling_agent()
+    cancel.set_result(CancelGoal.Response(return_code=CancelGoal.Response.ERROR_NONE))
+    PeerAgent.send_goal(waiting)
+    assert waiting.goal_cancellation is not None and not waiting.goal_sending
+    result.set_result(SimpleNamespace(status=GoalStatus.STATUS_CANCELED))
+    assert waiting.goal_cancellation is None
+
+    terminated, old_result, cancel, _, _ = cancelling_agent()
+    cancel.set_result(CancelGoal.Response(return_code=CancelGoal.Response.ERROR_GOAL_TERMINATED))
+    assert terminated.goal_cancellation is None
+    PeerAgent.send_goal(terminated)
+    replacement = terminated.work
+    old_result.set_result(SimpleNamespace(status=GoalStatus.STATUS_SUCCEEDED))
+    assert terminated.goal_sending and terminated.work is replacement and terminated.visits == []
+
+
+def test_missing_cancel_and_result_responses_lock_out_motion_after_deadline():
+    agent, result, _, published, events = cancelling_agent()
+    deadline = agent.goal_cancellation.deadline
+    PeerAgent._check_goal_cancellation(agent, deadline-.01)
+    assert not agent.cancel_dispatch_failed
+    PeerAgent._check_goal_cancellation(agent, deadline)
+    assert agent.mode == 'FAULT' and agent.cancel_dispatch_failed and not agent.nav_ready
+    assert ('goal_cancel_unconfirmed', {'reason': 'timeout'}) in events
+
+    result.set_result(SimpleNamespace(status=GoalStatus.STATUS_CANCELED))
+    PeerAgent.send_goal(agent)
+    PeerAgent.publish_authorization(agent)
+    assert agent.goal_cancellation is None and not agent.goal_sending and not published[-1].enabled
 
 
 def test_formation_hold_requires_a_current_settled_report_from_every_peer():
