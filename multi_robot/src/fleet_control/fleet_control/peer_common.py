@@ -60,13 +60,15 @@ def set_pose(message, values):
 
 
 def grid_message(data, resolution, origin, frame, stamp):
+    cells = np.ascontiguousarray(data, dtype=np.int8)
     message = OccupancyGrid()
     message.header.frame_id, message.header.stamp = frame, stamp
-    message.info.height, message.info.width = np.asarray(data).shape
+    message.info.height, message.info.width = cells.shape
     message.info.resolution = float(resolution)
     message.info.origin.position.x, message.info.origin.position.y = map(float, origin[:2])
     message.info.origin.orientation.w = 1.
-    message.data = np.asarray(data, dtype=np.int8).ravel().tolist()
+    # ROS int8[] is an array('b'). Copy the C-order bytes into its own storage.
+    message.data.frombytes(cells)
     return message
 
 

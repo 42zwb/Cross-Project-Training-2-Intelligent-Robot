@@ -36,14 +36,20 @@ def guard(tmp_path):
     op = node.create_publisher(Odometry, '/robot1/odom', 10)
     tp = node.create_publisher(TFMessage, '/robot1/tf', 10)
     mission = node.create_publisher(MissionCommand, '/fleet/peer/mission', EVENT_QOS)
-    outputs = []
-    node.create_subscription(Twist, '/robot1/diffdrive_controller/cmd_vel_unstamped',
-                             lambda m: outputs.append((time.monotonic(), m.linear.x)), 100)
+    outputs, rotations = [], []
+
+    def output(message):
+        received = time.monotonic()
+        outputs.append((received, message.linear.x))
+        rotations.append((received, message.angular.z))
+
+    node.create_subscription(Twist, '/robot1/diffdrive_controller/cmd_vel_unstamped', output, 100)
     serial = dict.fromkeys(cfg['members'], 0)
     sequence, request = 0, 0
     frozen = None
 
-    def spin(seconds, grants=True, sensors=True, freeze=False, late=False, old_boot=False, bad_map_age=None):
+    def spin(seconds, grants=True, sensors=True, freeze=False, late=False, old_boot=False,
+             bad_map_age=None, turn_rate=None):
         nonlocal sequence, request, frozen
         end, sent = time.monotonic()+seconds, 0.
         while time.monotonic() < end:
@@ -71,11 +77,13 @@ def guard(tmp_path):
                     'map_ages': {'robot1': 0. if bad_map_age is None else bad_map_age}})
                 mp.publish(mapping)
                 m = MissionCommand(session_id='guard-test', issuer_id='test', command_id='mission', revision=1,
-                    kind='explore', participant_boot_ids=['b1', 'b2', 'b3'], expires_at=now+1.)
+                    kind='explore' if turn_rate is None else 'formation',
+                    participant_boot_ids=['b1', 'b2', 'b3'], expires_at=now+1.)
                 mission.publish(m)
                 auth = LocalAuthorization(session_id='guard-test', robot_id='robot1', boot_id='b1',
                     sequence=sequence, mission_id='mission', request_id='request', resource='team_motion',
-                    frame_epoch='frame', enabled=True, maximum_speed=.2, limits_json='{}')
+                    frame_epoch='frame', enabled=True, maximum_speed=.2,
+                    limits_json=dumps({} if turn_rate is None else {'formation_turn_rate': turn_rate}))
                 ap.publish(auth)
                 command = Twist()
                 command.linear.x = .1
@@ -111,7 +119,7 @@ def guard(tmp_path):
                         events[name].publish(g)
             rclpy.spin_once(safety, timeout_sec=.001)
             rclpy.spin_once(node, timeout_sec=.001)
-        return outputs
+        return outputs if turn_rate is None else rotations
     try:
         yield safety, node, spin, outputs
     finally:
@@ -128,6 +136,18 @@ def test_guard_expires_majority_even_while_agent_command_and_heartbeat_continue(
     spin(.85, grants=False)
     assert outputs[-1][1] == 0.
     assert all(v == 0. for t, v in outputs if t >= failure+.8)
+
+
+def test_leased_formation_turn_ignores_nav_translation_and_stops_without_votes(guard):
+    _, _, spin, outputs = guard
+    rotations = spin(1., turn_rate=-.25)
+    assert any(w == -.25 for _, w in rotations)
+    assert all(v == 0. for _, v in outputs)
+    failure = time.monotonic()
+    spin(.85, grants=False, turn_rate=-.25)
+    assert rotations[-1][1] == 0.
+    assert all(w == 0. for t, w in rotations if t >= failure+.8)
+    assert all(v == 0. for _, v in outputs)
 
 
 def test_sensor_data_freeze_stops_before_eight_tenths_despite_live_commands_and_votes(guard):
@@ -175,3 +195,80 @@ def test_late_or_old_identity_votes_and_frozen_data_cannot_restore_motion(guard,
     assert any(v > .05 for _, v in outputs)
     spin(1.0, late=fault == 'late', old_boot=fault == 'old_boot', freeze=fault == 'frozen_sensor')
     assert outputs[-1][1] == 0.
+
+
+def test_new_estop_fences_old_clear_and_needs_fresh_authorization(guard):
+    safety, _node, spin, outputs = guard
+    spin(1.)
+    assert any(v > .05 for _, v in outputs)
+
+    def command(kind, ident, revision):
+        safety.mission(MissionCommand(session_id='guard-test', issuer_id='test',
+            command_id=ident, revision=revision, kind=kind,
+            participant_boot_ids=['b1', 'b2', 'b3'], expires_at=time.monotonic()+1.))
+
+    def clear(ident, revision, age=0.):
+        command('clear-estop', ident, revision)
+        safety.mission_votes[ident] = {'robot1': 'b1', 'robot2': 'b2'}
+        received = LocalAuthorization(session_id='guard-test', robot_id='robot1', boot_id='b1',
+            sequence=safety.auth_sequence+1, mission_id=ident, enabled=False, estop=False)
+        safety.authorize(received)
+        if age:
+            safety.authorization = (time.monotonic()-age, received)
+        safety.tick()
+
+    command('estop', 'stop-1', 10)
+    clear('clear-1', 11)
+    assert not safety.estop
+
+    command('estop', 'stop-2', 12)
+    safety.tick()
+    assert safety.estop and json.loads(safety.journal.path.read_text())['estop']
+    assert safety.clear_command is None
+
+    clear('clear-2', 13, age=.7)
+    assert safety.estop
+    clear('clear-2', 13)
+    assert not safety.estop and not json.loads(safety.journal.path.read_text())['estop']
+
+    # A retransmission of a consumed release cannot arm it again.
+    command('clear-estop', 'clear-2', 13)
+    assert safety.clear_command is None
+
+
+def test_pending_clear_survives_stop_heartbeat_and_commits_atomically(guard, monkeypatch):
+    safety, _node, spin, outputs = guard
+    spin(1.)
+    assert any(v > .05 for _, v in outputs)
+    previous_order = safety.command_order
+    clear = MissionCommand(session_id='guard-test', issuer_id='test',
+        command_id='new-clear', revision=10, kind='clear-estop',
+        participant_boot_ids=['b1', 'b2', 'b3'], expires_at=time.monotonic()+1.)
+    safety.mission(clear)
+    safety.mission_votes[clear.command_id] = {'robot1': 'b1', 'robot2': 'b2'}
+
+    def authorize(estop):
+        safety.authorize(LocalAuthorization(session_id='guard-test', robot_id='robot1',
+            boot_id='b1', sequence=safety.auth_sequence+1, mission_id=clear.command_id,
+            enabled=False, estop=estop))
+
+    # The stop heartbeat and the clear command travel on different topics.
+    authorize(True)
+    safety.tick()
+    assert safety.estop and safety.command_order == previous_order
+
+    authorize(False)
+    with monkeypatch.context() as patch:
+        def fail_write(**_values):
+            raise OSError('simulated unavailable journal')
+        patch.setattr(safety.journal, 'update', fail_write)
+        with pytest.raises(OSError, match='simulated unavailable journal'):
+            safety.tick()
+    assert safety.estop and safety.command_order == previous_order
+    stopped_state = json.loads(safety.journal.path.read_text())
+    assert stopped_state['estop'] and tuple(stopped_state['command_order']) == previous_order
+
+    safety.tick()
+    state = json.loads(safety.journal.path.read_text())
+    assert not safety.estop and state['estop'] is False
+    assert safety.command_id == clear.command_id == state['command_order'][2]

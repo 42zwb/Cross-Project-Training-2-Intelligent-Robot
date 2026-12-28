@@ -7,14 +7,14 @@ import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import (DeclareLaunchArgument, ExecuteProcess,
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, GroupAction,
                             IncludeLaunchDescription, OpaqueFunction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import (LaunchConfiguration, PathJoinSubstitution,
                                   PythonExpression)
 from launch_ros.actions import Node
-from turtlebot4_tutorial.launch_support import rendering_environment
+from turtlebot4_tutorial.launch_support import configure_bridges, rendering_environment
 from turtlebot4_tutorial.simulation_preflight import launch_preflight
 
 
@@ -28,6 +28,8 @@ ARGUMENTS = [
     DeclareLaunchArgument('gui', default_value='true', choices=['true', 'false']),
     DeclareLaunchArgument('software_rendering', default_value='true', choices=['true', 'false']),
     DeclareLaunchArgument('safety', default_value='false', choices=['true', 'false']),
+    DeclareLaunchArgument('bridge_backend', default_value='auto',
+                          choices=['auto', 'managed', 'system']),
     DeclareLaunchArgument('cmd_vel_topic', default_value='cmd_vel'),
     DeclareLaunchArgument('sensors_plugin', default_value='true',
                           choices=['true', 'false']),
@@ -136,6 +138,10 @@ def generate_launch_description():
         }.items(),
         condition=IfCondition(safety),
     )
+    simulator = GroupAction(scoped=True, actions=[
+        OpaqueFunction(function=configure_bridges),
+        OpaqueFunction(function=launch_world),
+        spawn,
+    ])
     return LaunchDescription(
-        ARGUMENTS + [OpaqueFunction(function=launch_preflight),
-                     OpaqueFunction(function=launch_world), spawn, safety_nodes])
+        ARGUMENTS + [OpaqueFunction(function=launch_preflight), simulator, safety_nodes])

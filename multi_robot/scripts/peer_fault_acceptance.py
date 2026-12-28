@@ -13,16 +13,16 @@ import numpy as np
 import yaml
 from rosgraph_msgs.msg import Clock
 from runtime_context import RuntimeClient
-from fleet_bringup.simulation_preflight import snapshot, _send, SESSION
+from fleet_bringup.simulation_preflight import snapshot, _send, read_process, still_alive, SESSION
 from fleet_control.geometry import Grid
 from fleet_control.peer_protocol import MEMBERS
 from fleet_mapping.grid import load_map
 from fleet_control.relative_evaluate import rows
 from acceptance_progress import AcceptanceProgress
-from peer_network_evidence import MotionRecorder, save_audit
+from peer_network_evidence import MotionRecorder, save_audit, stop_window, latest_truth
 from peer_acceptance_readiness import ReadinessHold, RecoverySpacingHold
 from peer_acceptance_routes import short_patrol
-from peer_acceptance_staging import (staging_plan, staging_release, release_segment_clear,
+from peer_acceptance_staging import (staging_plan, staging_release, release_segment_clear, route_vetoed,
                                      release_state_valid, release_clock_delay)
 
 
@@ -62,11 +62,13 @@ def main():
         (run/'peer-fault-acceptance.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
         print(value, flush=True)
 
-    def send(command, argument=''):
+    def send(command, argument='', *, staging_owner=None):
         progress.check()
         result = api.request('command', dict(command=command, argument=argument), timeout=20)
         progress.check()
         if not result['success']:
+            if staging_owner is not None and command == 'patrol' and route_vetoed(result, staging_owner):
+                return result
             progress.report['rejected_command'] = dict(command=command, argument=argument, response=result)
             raise RuntimeError(result['message'])
         return result
@@ -239,9 +241,9 @@ def main():
             plan_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2)+'\n')
             if plan is None:
                 raise RuntimeError('一次临时退让后的真实观测仍不支持原有净空的三段分散路线')
-        targets = dict(plan)
-
-        for index, (owner, target) in enumerate(plan):
+        index, replanned = 0, False
+        while index < len(plan):
+            owner, target = plan[index]
             current = settle(MEMBERS, all_members=True, stage='ready_before_staging_leg',
                              timeout=min(60., budget()))
             if (current['coordinate_frame'] != state['coordinate_frame'] or any(
@@ -252,11 +254,54 @@ def main():
             allowed = grids[owner].allowed(others=others, other_clearance=.9)
             if grids[owner].astar(current['robots'][owner]['pose'], target, allowed) is None:
                 raise RuntimeError(owner+' 当前起点或同伴位置不再支持已选分散路线')
-            send('patrol', json.dumps(dict(routes={owner: [target]},
-                 coordinate_frame=state['coordinate_frame'], cycles=1, dwell=0, goal_timeout=240)))
+            result = send('patrol', json.dumps(dict(routes={owner: [target]},
+                 coordinate_frame=state['coordinate_frame'], cycles=1, dwell=0, goal_timeout=240)),
+                 staging_owner=None if replanned else owner)
+            if not result['success']:
+                # No fault has been injected and the required owner rejected
+                # this dispatch. Fence it, then solve all three legs anew.
+                # A timeout or a second veto still fails the case. Neither
+                # the 500 s budget nor the one-retreat allowance is renewed.
+                replanned = True
+                folder = run/'staging-replans'/str(time.monotonic_ns())
+                folder.mkdir(parents=True)
+                veto = dict(owner=owner, target=target, response=result, plan=plan,
+                            leg=index, identities=identities, frame=state['coordinate_frame'])
+                (folder/'veto.json').write_text(json.dumps(veto, ensure_ascii=False, indent=2))
+                progress.report.setdefault('staging_replans', []).append(str(folder))
+                send('pause')
+                settle(MEMBERS, all_members=True, stage='staging_veto_stationary',
+                       timeout=min(60., budget()))
+                directory = folder/'observed'
+                progress.stage('staging_veto_export', min(20., budget()))
+                receipt = send('save', str(directory))
+                current = settle(MEMBERS, all_members=True, stage='ready_after_staging_veto',
+                                 timeout=min(60., budget()))
+                frame = json.loads((directory/'frame.json').read_text())
+                if (frame.get('save_command_id') != receipt['command_id']
+                        or frame.get('partial') is not False or set(receipt['members']) != set(MEMBERS)
+                        or frame['frame_epoch'] != state['coordinate_frame']
+                        or current['coordinate_frame'] != state['coordinate_frame'] or any(
+                        (current['robots'][n]['boot_id'], current['robots'][n]['map_epoch']) != identities[n]
+                        or (frame['transforms'].get(n, {}).get('boot_id'),
+                            frame['transforms'].get(n, {}).get('map_epoch')) != identities[n] for n in MEMBERS)):
+                    raise RuntimeError('分散路线重算前地图不完整、成员身份或坐标已变化')
+                for n in MEMBERS:
+                    data, meta = load_map(directory/('replica_'+n+'.yaml'))
+                    grids[n] = Grid(data, meta['resolution'], meta['origin'][:2], .18, .35)
+                poses = {n: current['robots'][n]['pose'] for n in MEMBERS}
+                plan = staging_plan(grids, poses, seeds, rejected=(owner, target))
+                evidence.update(poses=poses, maps=str(directory), plan=plan, veto=str(folder/'veto.json'))
+                plan_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2)+'\n')
+                if plan is None:
+                    raise RuntimeError('车端拒绝后没有满足原净空和间隔的全新三车路线')
+                index = 0
+                continue
             remaining = budget()
             progress.stage('safe_region_staging', remaining, owner=owner, leg=index)
             wait(lambda s: s['robots'][owner]['mode'] == 'PATROL_COMPLETE', remaining)
+            index += 1
+        targets = dict(plan)
         staged = settle(MEMBERS, all_members=True, stage='safe_staging_stationary',
                         timeout=min(60., budget()))
         poses = {n: staged['robots'][n]['pose'] for n in MEMBERS}
@@ -380,21 +425,14 @@ def main():
         # or decide when to terminate the exploration mission.
         samples = rows(run/'truth.jsonl')
         clock, failed = ('steady_time', failure_time) if monotonic_truth else ('sim_time', failure_sim)
-        window = [r for r in samples if failed <= r[clock] <= failed+2.0 and name in r['robots']]
-        stopped_at = None
-        for i in range(1, len(window)-2):
-            current = window[i]
-            tail = window[i:i+3]
-            p = current['robots'][name]
-            if (tail[-1][clock]-tail[0][clock] >= .18
-                and all(math.dist(t['robots'][name][:2], p[:2]) < .003
-                   and abs(math.atan2(math.sin(t['robots'][name][2]-p[2]), math.cos(t['robots'][name][2]-p[2]))) < .008 for t in tail)):
-                stopped_at = current[clock]-failed
-                break
+        window = [r for r in samples if failed <= r[clock] <= failed+2.0]
+        hold = stop_window(window, name, clock)
+        stopped_at = hold[0][clock]-failed if hold else None
         if stopped_at is None or stopped_at > 1.5 or authority is not None and authority > .8:
             raise AssertionError(dict(robot=name, authorization_stop=authority, physical_stop=stopped_at))
         return dict(authorization_stop_seconds=authority, physical_stop_seconds=stopped_at,
-                    physical_stop_clock=clock)
+                    physical_stop_clock=clock, fault_time=failed, stop_samples=len(hold),
+                    stop_hold_seconds=hold[-1][clock]-hold[0][clock])
 
     def restore(process, name, component):
         log = (run/name/('fault-restore-'+component+'.log')).open('a')
@@ -435,12 +473,26 @@ def main():
                             process = find(name, component)
                             progress.stage('process_fault_stop', 5, robot=name, component=component, action=action)
                             state = api.state(timeout=.05)
+                            if not still_alive(process):
+                                raise RuntimeError(f'{name}/{component} 故障注入前已经退出')
                             failed, sim = time.monotonic(), state['sim_time']
                             _send(process, signal.SIGSTOP if action == 'freeze' else signal.SIGINT)
                             progress.report['fault_injected'] = True
                             if action == 'freeze':
                                 resumed.append(process)
                             timing = stopping_sample(name, failed, sim)
+                            # A delivered signal alone is not evidence that the fault took effect.
+                            while action == 'exit' and still_alive(process) and time.monotonic()-failed < 5.:
+                                progress.check()
+                                time.sleep(.025)
+                            status = read_process(process.pid)
+                            if action == 'freeze':
+                                if not status or status.start != process.start or status.state not in ('T', 't'):
+                                    raise RuntimeError(f'{name}/{component} 未确认冻结')
+                            elif still_alive(process):
+                                raise RuntimeError(f'{name}/{component} 旧进程仍在运行，拒绝重复启动')
+                            timing.update(fault_pid=process.pid, fault_start=process.start,
+                                          fault_confirmed=True)
                             send('pause')
                             if action == 'freeze':
                                 _send(process, signal.SIGCONT)
@@ -620,23 +672,26 @@ def main():
             if not args.skip_clock:
                 progress.report.update(case=dict(action='world_pause_and_resume'), fault_injected=False)
                 patrol('robot1')
-                latest = rows(run/'truth.jsonl')[-1]
-                command = ['ign', 'service', '-s', '/world/fleet_arena/control',
-                           '--reqtype', 'ignition.msgs.WorldControl', '--reptype', 'ignition.msgs.Boolean',
-                           '--timeout', '1500', '--req']
+                control = Path(__file__).resolve().parents[1]/'install/fleet_bridge/lib/fleet_bridge/fleet_world_control'
+                if not control.is_file():
+                    raise RuntimeError('缺少物理暂停工具，请重新编译 fleet_bridge')
                 progress.stage('world_pause_and_resume', 120)
+                # Read the last complete line immediately before the request.
+                # Avoid destroying an hour of decoded truth objects on the
+                # critical path. No truth data enters motion decisions.
+                latest = latest_truth(run/'truth.jsonl')
                 try:
                     failed = time.monotonic()
-                    response = subprocess.run(command+['pause: true'], capture_output=True, text=True,
-                                              check=True, timeout=5)
+                    subprocess.run([control, 'pause'], check=True, timeout=5)
+                    acknowledged = time.monotonic()
                     progress.report['fault_injected'] = True
-                    if 'true' not in response.stdout:
-                        raise RuntimeError('Gazebo 未确认暂停物理仿真：'+response.stdout)
                     until = failed+2.2
                     while time.monotonic() < until:
                         peer.spin(.02)
                     history = recorder.snapshot('robot1')[0]
                     nonzero = [t for t, v, w in history if t >= failed-.6 and (abs(v) > .001 or abs(w) > .001)]
+                    if not any(t < failed for t in nonzero):
+                        raise AssertionError('物理暂停前没有独立速度证据')
                     zeros = [t for t, v, w in history if t > max([failed]+nonzero)
                              and abs(v) < .001 and abs(w) < .001]
                     authority = min(zeros)-failed if zeros else math.inf
@@ -645,14 +700,19 @@ def main():
                     send('pause')
                 finally:
                     resumed_at = time.monotonic()
-                    subprocess.run(command+['pause: false'], capture_output=True, text=True, check=True, timeout=5)
+                    subprocess.run([control, 'resume'], check=True, timeout=5)
                 wait(lambda s: all(r.get('ready') and not r.get('goal') for r in s['robots'].values()), 120)
-                after = next(t for t in rows(run/'truth.jsonl')
+                truth = rows(run/'truth.jsonl')
+                if any(acknowledged+.2 < t['steady_time'] < resumed_at for t in truth):
+                    raise AssertionError('物理暂停确认后仍有新的真值采样')
+                after = next(t for t in truth
                              if t['steady_time'] > resumed_at and 'robot1' in t['robots'])
                 displacement = math.dist(latest['robots']['robot1'][:2], after['robots']['robot1'][:2])
                 if displacement > .05:
                     raise AssertionError('物理暂停/恢复后出现未授权位移：'+str(displacement))
                 record(dict(action='world_pause_and_resume', authorization_stop_seconds=authority,
+                            fault_time=failed, pause_ack_seconds=acknowledged-failed,
+                            before_sample_age=failed-latest['steady_time'],
                             resume_displacement=displacement, passed=True,
                             physical_observation='physics pause acknowledged; first resumed truth pose checked'))
             if not args.skip_restart_estop:
@@ -666,9 +726,23 @@ def main():
                     assert peer.states[name][1].estop and state['robots'][name].get('goal') is None
                     wait(lambda s: (guard := recorder.latest(name)) and time.monotonic()-guard[0] < .5
                          and guard[1].get('estop'), 5)
-                send('clear-estop')
+                clear_started = time.monotonic()
+                clear_id = send('clear-estop')['command_id']
+                # A quorum reply can arrive before the last guard receives its release.
+                def released(state):
+                    for robot in MEMBERS:
+                        item = peer.states.get(robot)
+                        guard = recorder.latest(robot)
+                        if not item or item[1].mission_id != clear_id or item[1].estop:
+                            return False
+                        if (not guard or guard[0] < clear_started or time.monotonic()-guard[0] >= .5
+                                or guard[1].get('estop') is not False):
+                            return False
+                    return True
+                wait(released, 10)
                 send('pause')
-                record(dict(action='restart_preserves_estop_and_discards_goals', passed=True))
+                record(dict(action='restart_preserves_estop_and_discards_goals', passed=True,
+                            clear_command=clear_id, guards_released=list(MEMBERS)))
             (run/'peer-fault-summary.json').write_text(json.dumps(dict(passed=True, full_matrix=full_matrix,
                  completed_cases=len(report), process_cases=sum(r.get('component') is not None for r in report)), indent=2))
         finally:

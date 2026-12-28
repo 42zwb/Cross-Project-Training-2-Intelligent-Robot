@@ -16,7 +16,7 @@ from std_msgs.msg import String
 from std_srvs.srv import SetBool
 from tf2_ros import Buffer, TransformException, TransformListener
 
-from .motion_safety import finite_twist, scan_is_valid, stamp_is_fresh
+from .motion_safety import finite_twist, scan_is_valid, stamp_is_fresh, valid_timeout
 
 
 class VelocityArbiter(Node):
@@ -77,6 +77,8 @@ class VelocityArbiter(Node):
 
     def on_command(self, source, message):
         """Store a finite command or reject the whole message."""
+        if self.estop:
+            return
         if not finite_twist(message):
             self.commands.pop(source, None)
             self.get_logger().error(
@@ -94,24 +96,24 @@ class VelocityArbiter(Node):
     def on_odom(self, message):
         """Track the latest finite odometry message."""
         position = message.pose.pose.position
-        velocity = message.twist.twist
+        orientation = message.pose.pose.orientation
         self.odom = message
         self.odom_received = time.monotonic()
         self.odom_valid = all(math.isfinite(value) for value in (
-            position.x, position.y, velocity.linear.x, velocity.angular.z))
+            position.x, position.y, position.z, orientation.x,
+            orientation.y, orientation.z, orientation.w,
+        )) and finite_twist(message.twist.twist)
 
     def _transform_age(self, parent, child):
         try:
             transform = self.buffer.lookup_transform(parent, child, Time())
         except TransformException:
             return None
-        age = (
-            self.get_clock().now()
-            - Time.from_msg(transform.header.stamp)
-        ).nanoseconds * 1e-9
+        stamp = transform.header.stamp
+        now_ns = self.get_clock().now().nanoseconds
         timeout = float(self.get_parameter('tf_timeout').value)
-        if -0.5 <= age <= timeout:
-            return age
+        if stamp_is_fresh(stamp, now_ns, timeout):
+            return (now_ns - stamp.sec * 1_000_000_000 - stamp.nanosec) * 1e-9
         return None
 
     def _sensor_reason(self, source):
@@ -119,6 +121,8 @@ class VelocityArbiter(Node):
         now_ns = self.get_clock().now().nanoseconds
         scan_timeout = float(self.get_parameter('scan_timeout').value)
         odom_timeout = float(self.get_parameter('odom_timeout').value)
+        if not valid_timeout(scan_timeout) or not valid_timeout(odom_timeout):
+            return '传感器超时参数无效'
         if self.scan is None or now - self.scan_received > scan_timeout:
             return '雷达超时'
         if not self.scan_valid:
@@ -143,6 +147,9 @@ class VelocityArbiter(Node):
 
     def _select(self):
         timeout = float(self.get_parameter('command_timeout').value)
+        if not valid_timeout(timeout):
+            self.commands.clear()
+            return None, None
         now = time.monotonic()
         for source in ('teleop', 'aux', 'nav'):
             entry = self.commands.get(source)

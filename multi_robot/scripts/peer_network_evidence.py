@@ -6,6 +6,34 @@ import time
 from collections import deque
 
 
+def stop_window(window, robot, clock):
+    """Find at least three consecutive samples covering the full 180 ms hold.
+
+    The probe normally samples about every 60 ms. Two sample intervals do not
+    prove a 180 ms hold. Keep every intervening pose and the original tolerances.
+    """
+    if any(not a[clock] < b[clock] for a, b in zip(window, window[1:])):
+        return []
+    for i in range(1, len(window)-2):
+        first = window[i]
+        if robot not in first['robots']:
+            continue
+        p = first['robots'][robot]
+        for j in range(i+1, len(window)):
+            row = window[j]
+            gap = row[clock]-window[j-1][clock]
+            if robot not in row['robots'] or not 0. < gap <= .25:
+                break
+            q = row['robots'][robot]
+            yaw = q[2]-p[2]
+            if not (math.dist(q[:2], p[:2]) < .003
+                    and abs(math.atan2(math.sin(yaw), math.cos(yaw))) < .008):
+                break
+            if j-i >= 2 and row[clock]-first[clock] >= .18:
+                return window[i:j+1]
+    return []
+
+
 def source_steady(info, received, wall_ns):
     """DDS uses host wall time, independently of ROS /clock and callback delay."""
     source = info.get('source_timestamp', 0)
@@ -15,6 +43,23 @@ def source_steady(info, received, wall_ns):
     if stamp > received+.02 or received-stamp > 10.:
         raise ValueError('DDS 源时间戳与本机观测时钟不一致或消息积压超过 10 秒')
     return stamp
+
+
+def latest_truth(path):
+    """Read the last complete record, ignoring only an in-flight final line."""
+    with open(path, 'rb') as stream:
+        end = stream.seek(0, 2)
+        size = 8192
+        while True:
+            start = max(0, end-size)
+            stream.seek(start)
+            lines = stream.read(end-start).split(b'\n')
+            for line in reversed(lines[int(start > 0):-1]):
+                if line.strip():
+                    return json.loads(line)
+            if not start:
+                raise ValueError('缺少完整的暂停前真值样本')
+            size *= 2
 
 
 class MotionRecorder:

@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Independent acceptance telemetry; publishes no missions or control data."""
-import json
 from pathlib import Path
 import sys
 import time
 import rclpy
 from fleet_control.peer_client import PeerClient
 from fleet_control.peer_recording import RawMapRecorder, NavigationRecorder
-from fleet_control.peer_common import STATE_QOS
+from fleet_control.peer_common import STATE_QOS, dumps
 from fleet_control.ros_runtime import RosRuntime
 from fleet_interfaces.msg import MapSnapshot
 from nav_msgs.msg import OccupancyGrid
@@ -45,7 +44,7 @@ def main():
                     state = client.state(.5)
                     maps.checkpoint(state)
                     navigation.checkpoint(state, client.states)
-                    stream.write(json.dumps(state, ensure_ascii=False, allow_nan=False)+'\n')
+                    stream.write(dumps(state)+'\n')
         finally:
             client.close()
 

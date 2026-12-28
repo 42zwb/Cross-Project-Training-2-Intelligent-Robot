@@ -13,6 +13,7 @@ from fleet_control.peer_protocol import MEMBERS
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 from peer_acceptance_staging import (staging_plan, staging_release, release_segment_clear,
                                      release_observation_valid, release_state_valid, release_clock_delay)
+from peer_acceptance_routes import patrol_routes, patrol_release
 
 
 def captured():
@@ -28,6 +29,25 @@ def captured():
 
 def space():
     return Grid(np.zeros((140, 320), np.int16), .05, (-2., -3.5))
+
+
+def test_end_of_exploration_close_pair_requires_retreat_before_full_patrol():
+    with np.load(Path(__file__).parent/'data/patrol_close_pair.npz') as raw:
+        grids = {n: Grid(raw[n+'_data'], float(raw[n+'_resolution']), tuple(raw[n+'_origin']))
+                 for n in MEMBERS}
+        poses = {n: raw[n+'_pose'].tolist() for n in MEMBERS}
+    assert patrol_routes(grids, poses) is None
+    release = patrol_release(grids, poses)
+    owner, target = release['owner'], release['target']
+    assert owner in ('robot2', 'robot3')
+    assert release_segment_clear(grids[owner], poses[owner], target, release['others'].values())
+    moved = dict(poses)
+    moved[owner] = target
+    assert release_observation_valid(moved, release)
+    routes = patrol_routes(grids, moved)
+    assert set(routes) == set(MEMBERS) and all(len(v) == 2 for v in routes.values())
+    poses['robot2'] = poses['robot3']
+    assert patrol_release(grids, poses) is None
 
 
 def test_exact_close_pair_has_targets_but_cannot_step_out_of_the_original_mask():

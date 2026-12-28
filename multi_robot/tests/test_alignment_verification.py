@@ -8,6 +8,7 @@ from fleet_control.peer_agent import PeerAgent
 def agent():
     return SimpleNamespace(map_aligned=lambda: True, local_ready=True, stopped=lambda now: True,
         pose=(0., 0., 0.), alignment_verified=False, alignment_ever_verified=False, alignment_hold=None, verified_at=None,
+        rejoin_min_revision=0,
         team_transform=lambda: (0., 0., 0.),
         mapping=(0., SimpleNamespace(revision=5), {'confirmed_local_revision': 5, 'registered_local_revision': 5}),
         pose_sim_time=0., pose_steady_time=0., epoch=2, team_initialized=True, record=lambda *a, **k: None)
@@ -26,6 +27,39 @@ def test_map_match_requires_three_seconds_of_stationary_pose_before_motion_ready
     node.local_ready = False
     PeerAgent.verify_alignment(node, 6.)
     assert not node.alignment_verified
+
+
+def test_stopped_yaw_jump_fences_the_already_published_grid():
+    node = agent()
+    PeerAgent.verify_alignment(node, 1.)
+    node.pose = (0., 0., .0405)
+    PeerAgent.verify_alignment(node, 2.)
+    PeerAgent.verify_alignment(node, 6.)
+    assert not node.alignment_verified
+    node.mapping[1].revision = 6
+    node.mapping[2].update(confirmed_local_revision=6, registered_local_revision=6)
+    PeerAgent.verify_alignment(node, 6.1)
+    assert node.alignment_verified
+
+
+def test_failed_retention_fences_old_registration_even_after_diagnostics_roll_over():
+    node = agent()
+    node.mapping[1].revision = 49
+    details = node.mapping[2]
+    details.update(confirmed_local_revision=49, registered_local_revision=49)
+    PeerAgent.verify_alignment(node, 1.)
+    node.mapping[1].revision = 52
+    details['geometry'] = dict(checks=[dict(reference_revision=r, revision=51,
+                                            reason='geometry_threshold') for r in (43, 44)])
+    PeerAgent.verify_alignment(node, 4.1)
+    assert not node.alignment_verified
+    details['geometry']['checks'] = []
+    details.update(confirmed_local_revision=52, registered_local_revision=50)
+    PeerAgent.verify_alignment(node, 5.)
+    assert not node.alignment_verified
+    details['registered_local_revision'] = 52
+    PeerAgent.verify_alignment(node, 5.1)
+    assert node.alignment_verified
 
 
 def test_moving_or_unstable_pose_cannot_finish_initial_verification():

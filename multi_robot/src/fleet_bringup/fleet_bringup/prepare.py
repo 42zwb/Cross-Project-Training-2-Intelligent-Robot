@@ -384,7 +384,7 @@ def remove_sim_lidar_self_occlusion(root):
             link.remove(visual)
 
 
-def prepare(out, config, *, remove_lidar_visuals=True):
+def prepare(out, config, *, remove_lidar_visuals=True, peer_slam=False):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     cfg = validate_config(yaml.safe_load(Path(config).read_text()))
@@ -487,6 +487,11 @@ def prepare(out, config, *, remove_lidar_visuals=True):
         )
         (out / f"{n}.urdf").write_text(ET.tostring(root, encoding="unicode"))
         (out / f"{n}_nav.yaml").write_text(yaml.safe_dump(nav_config(n, cfg)))
+        # Differential-drive turns accumulate encoder yaw error from slip.
+        # Keep odometry for extrapolation and translation, but avoid giving
+        # wheel yaw the same weight as scan-matched local SLAM (1e5) when
+        # the back end optimizes a newly booted peer's short trajectory.
+        peer_tuning = "POSE_GRAPH.optimization_problem.odometry_rotation_weight=1e4\n" if peer_slam else ""
         (out / f"{n}.lua").write_text(
             """include "map_builder.lua"
 include "trajectory_builder.lua"
@@ -512,10 +517,10 @@ TRAJECTORY_BUILDER_2D.motion_filter.max_distance_meters=.1
 TRAJECTORY_BUILDER_2D.motion_filter.max_angle_radians=.05
 POSE_GRAPH.optimize_every_n_nodes=50
 POSE_GRAPH.constraint_builder.min_score=.65
-return options
 """.replace(
                 "N/", n + "/"
             )
+            + peer_tuning + "return options\n"
         )
     combined = {}
     for r in cfg["robots"]:

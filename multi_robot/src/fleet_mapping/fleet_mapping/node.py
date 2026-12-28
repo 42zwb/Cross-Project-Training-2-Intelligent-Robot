@@ -298,9 +298,9 @@ class Mapping(Node):
         m.info.origin.position.x = self.cfg["arena"][0]
         m.info.origin.position.y = self.cfg["arena"][1]
         m.info.origin.orientation.w = 1.0
-        payload = self.data.tobytes()
+        payload = np.asarray(self.data, dtype=np.int8).tobytes()
         if payload != getattr(self, "last_map_payload", None):
-            m.data = self.data.flatten().tolist()
+            m.data.frombytes(payload)
             self.pub.publish(m)
             self.last_map_payload = payload
         self.status.publish(

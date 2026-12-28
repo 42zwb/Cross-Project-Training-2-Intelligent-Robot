@@ -3,7 +3,19 @@ from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 from peer_network_evidence import audit_motion
-from peer_network_evidence import source_steady, save_audit
+from peer_network_evidence import source_steady, save_audit, latest_truth
+
+
+def test_pause_snapshot_reads_last_complete_truth_record(tmp_path):
+    path = tmp_path/'truth.jsonl'
+    path.write_bytes(b'{"steady_time":0}\n'+b' '*9000+b'{"steady_time":1}\n{"steady_time":')
+    assert latest_truth(path) == {'steady_time': 1}
+    path.write_bytes(b'{"steady_time":')
+    with pytest.raises(ValueError):
+        latest_truth(path)
+    path.write_bytes(b'{"steady_time":1}\ninvalid\n')
+    with pytest.raises(ValueError):
+        latest_truth(path)
 
 
 def samples(moving=True):

@@ -44,6 +44,7 @@ def recovery(monkeypatch):
         geometry_members=lambda now: members)
     target = snapshots['robot3', 'current'].revision
     node = SimpleNamespace(map_aligned=lambda: True, local_ready=True, stopped=lambda now: True,
+        epoch=snapshots['robot3', 'current'].epoch, rejoin_min_revision=0,
         pose=(0., 0., 0.), alignment_verified=False, alignment_ever_verified=True, alignment_hold=None, verified_at=None,
         team_transform=lambda: (0., 0., 0.), mapping=(100., SimpleNamespace(revision=target),
             {'confirmed_local_revision': 0}), pose_sim_time=0., pose_steady_time=100.,

@@ -8,6 +8,8 @@ from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Joy
 
+from .motion_safety import valid_timeout
+
 
 class JoystickControl(Node):
     def __init__(self):
@@ -26,6 +28,11 @@ class JoystickControl(Node):
         self.create_timer(0.1, self.stop_if_stale)
 
     def on_joy(self, joy):
+        if not valid_timeout(self.get_parameter('joy_timeout').value):
+            self.get_logger().error('手柄超时参数无效，已停止。',
+                                    throttle_duration_sec=2.0)
+            self.publish_stop()
+            return
         linear_axis = self.get_parameter('linear_axis').value
         angular_axis = self.get_parameter('angular_axis').value
         enable_button = self.get_parameter('enable_button').value
@@ -74,11 +81,9 @@ class JoystickControl(Node):
     def stop_if_stale(self):
         if self.last_joy is None or self.is_stopped:
             return
-        timeout = float(self.get_parameter('joy_timeout').value)
-        if not math.isfinite(timeout):
-            timeout = 0.0
-        timeout = max(timeout, 0.0)
-        if time.monotonic() - self.last_joy > timeout:
+        timeout = self.get_parameter('joy_timeout').value
+        if (not valid_timeout(timeout)
+                or time.monotonic() - self.last_joy > timeout):
             self.get_logger().warning(
                 '手柄数据超时，已发送停止指令。', throttle_duration_sec=2.0)
             self.publish_stop()

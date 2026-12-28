@@ -18,7 +18,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import OccupancyGrid
-from tf2_ros import Buffer, TransformListener, TransformException
+from tf2_ros import TransformListener, TransformException
 from fleet_interfaces.msg import (MapSnapshot, RelativeConstraint, MapContinuity,
                                   MappingState, PeerState, LocalAuthorization)
 from fleet_mapping.grid import valid_grid_message, mask_robot_returns
@@ -28,8 +28,8 @@ from fleet_mapping.continuity import retained_geometry_job
 from fleet_mapping.registration import (ConstraintGraph, angle, assess, compose,
                                         dynamic_fusion, inverse, registration_job, transform_points, voronoi_mask, anchor_key,
                                         MIN_MATCH_SCORE, MAX_MATCH_RMS, initialize_registration_worker)
-from .geometry import peer_obstacle_grid, navigation_peer_radius
-from .ros_runtime import RosRuntime
+from .geometry import peer_obstacle_grid, navigation_peer_radius, turn_clearance_mask
+from .ros_runtime import PeerTransformBuffer, RosRuntime
 from .peer_protocol import MEMBERS, ReplayWindow, digest, lost_peer_radius
 from .peer_transport import PeerInbox
 from .peer_continuity import constraint_consistent_with_odometry, component_bodies_consistent
@@ -46,7 +46,7 @@ class LocalMapper(Node):
         self.session, self.epoch = self.cfg['session_id'], self.cfg['map_epoch']
         self.frame = local_frame(self.name, self.epoch)
         self.inbox = PeerInbox(self, self.cfg)
-        self.buffer = Buffer()
+        self.buffer = PeerTransformBuffer(self.get_clock())
         self.listener = TransformListener(self.buffer, self)
         self.maps, self.received, self.peers, self.mapper_states = {}, {}, {}, {}
         self.last_positions = {}
@@ -604,6 +604,8 @@ class LocalMapper(Node):
                                     & (pts[:, 1] >= b[1]+margin) & (pts[:, 1] <= b[3]-margin)).reshape(nav.shape)
                         else:
                             mask = voronoi_mask(nav.shape, self.cfg['resolution'], origin, seeds, self.name, margin)
+                        if limits.get('extra_turn_clearance'):
+                            mask = turn_clearance_mask(mask, self.cfg['resolution'], self.cfg['robot_radius'])
                         nav[~mask] = 100
                 except (ValueError, KeyError, TypeError):
                     nav[:] = 100

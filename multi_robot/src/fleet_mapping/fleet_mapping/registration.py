@@ -1,5 +1,6 @@
 """Unknown-origin grid registration. Only observed local grids enter matching."""
 from dataclasses import dataclass
+from functools import cached_property
 import math
 import hashlib
 import cv2
@@ -12,6 +13,8 @@ from .grid import fuse
 
 MIN_MATCH_SCORE = .80
 MAX_MATCH_RMS = .06
+MAX_CYCLE_TRANSLATION_ERROR = .15
+MAX_CYCLE_YAW_ERROR = math.radians(3)
 _worker_stop_event = None
 
 
@@ -64,13 +67,17 @@ class Snapshot:
     def points(self, pixels):
         return transform_points(self.origin, (np.asarray(pixels)+0.5)*self.resolution)
 
+    def _flat_points(self, cells):
+        y, x = np.divmod(cells, self.data.shape[1])
+        return self.points(np.column_stack([x, y]))
+
     def occupied(self, limit=5000, edges=False):
         occupied = self.data >= 65
         if edges:
             occupied &= ~ndimage.binary_erosion(occupied)
-        y, x = np.where(occupied)
-        step = max(1, int(math.ceil(len(x)/limit)))
-        return self.points(np.column_stack([x[::step], y[::step]]))
+        cells = np.flatnonzero(occupied)
+        step = max(1, int(math.ceil(len(cells)/limit)))
+        return self._flat_points(cells[::step])
 
     def samples(self, points):
         local = transform_points(inverse(self.origin), points)/self.resolution
@@ -138,18 +145,42 @@ def distinctive_support(points, resolution=.05):
                 and np.linalg.norm(np.ptp(points[remaining], axis=0)) >= .8)
 
 
+class _AssessmentView:
+    """Reuse map-only inputs across candidate poses within one fit."""
+
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+
+    @cached_property
+    def occupied(self):
+        return self.snapshot.occupied()
+
+    @cached_property
+    def distance_cells(self):
+        return ndimage.distance_transform_edt(self.snapshot.data < 65)
+
+    @cached_property
+    def observed(self):
+        cells = np.flatnonzero(self.snapshot.data >= 0)
+        stride = max(1, len(cells)//5000)
+        return self.snapshot._flat_points(cells[::stride])
+
+
 def assess(a, b, pose):
+    if not isinstance(a, _AssessmentView):
+        a = _AssessmentView(a)
+    if not isinstance(b, _AssessmentView):
+        b = a if a.snapshot is b else _AssessmentView(b)
     scores, rms_values, overlaps, conflicts = [], [], [], []
     for source, target, transform in ((a, b, pose), (b, a, inverse(pose))):
-        points = transform_points(transform, target.occupied())
+        points = transform_points(transform, target.occupied)
         if len(points) < 20:
             return None
-        values, cells, valid = source.samples(points)
+        values, cells, valid = source.snapshot.samples(points)
         seen = valid & (values >= 0)
         if seen.sum() < 20:
             return None
-        distance = ndimage.distance_transform_edt(source.data < 65)*source.resolution
-        distances = distance[cells[seen, 1], cells[seen, 0]]
+        distances = source.distance_cells[cells[seen, 1], cells[seen, 0]]*source.snapshot.resolution
         supported = points[seen][distances < .13]
         # Removing uncertain evidence must not let a tiny matching fragment
         # certify two otherwise unrelated maps. Require actual obstacle
@@ -157,7 +188,7 @@ def assess(a, b, pose):
         if (len(supported) < max(20, .20*len(points))
                 or np.linalg.eigvalsh(np.cov(supported.T))[0] < .02):
             return None  # A single observed line cannot determine SE(2).
-        if not distinctive_support(supported, source.resolution):
+        if not distinctive_support(supported, source.snapshot.resolution):
             return None
         # Fusion classifies 26..64 as uncertain, not free. A target obstacle
         # projected far into that band supplies no geometric contradiction.
@@ -174,10 +205,8 @@ def assess(a, b, pose):
         residual = np.sort(np.minimum(distances, .4))[:retained]
         rms_values.append(float(np.sqrt(np.mean(residual**2))))
         conflicts.append(float(np.mean((distances > 0.20) & (selected_values <= 25))))
-        yy, xx = np.where(target.data >= 0)
-        stride = max(1, len(xx)//5000)
-        observed = transform_points(transform, target.points(np.column_stack([xx[::stride], yy[::stride]])))
-        other, _, _ = source.samples(observed)
+        observed = transform_points(transform, target.observed)
+        other, _, _ = source.snapshot.samples(observed)
         overlaps.append(float(np.mean(other >= 0)))
     if min(overlaps) < 0.20 or max(conflicts) > 0.08:
         return None
@@ -264,8 +293,9 @@ def _refine_edges(source_edges, target_edges, initial, iterations=12):
         good_edges = distances < .20
         if good_edges.sum() < 20:
             break
-        fit = least_squares(lambda p: (transform_points(p, target_edges[good_edges])
-                          - source_edges[neighbors[good_edges]]).ravel(),
+        moving = target_edges[good_edges]
+        fixed = source_edges[neighbors[good_edges]]
+        fit = least_squares(lambda p: (transform_points(p, moving) - fixed).ravel(),
                             pose, loss='huber', f_scale=.04, max_nfev=15)
         pose = (float(fit.x[0]), float(fit.x[1]), angle(float(fit.x[2])))
     return pose
@@ -290,12 +320,13 @@ def _refine_edges_bidirectional(source_edges, target_edges, initial, iterations=
         if min(forward_mask.sum(), backward_mask.sum()) < 20:
             break
 
+        forward_moving, forward_fixed = target_edges[forward_mask], source_edges[forward_neighbors[forward_mask]]
+        backward_moving, backward_fixed = source_edges[backward_mask], target_edges[backward_neighbors[backward_mask]]
+
         def residual(p):
             return np.concatenate([
-                (transform_points(p, target_edges[forward_mask])
-                 - source_edges[forward_neighbors[forward_mask]]).ravel(),
-                (transform_points(inverse(p), source_edges[backward_mask])
-                 - target_edges[backward_neighbors[backward_mask]]).ravel()])
+                (transform_points(p, forward_moving) - forward_fixed).ravel(),
+                (transform_points(inverse(p), backward_moving) - backward_fixed).ravel()])
 
         fit = least_squares(residual, pose, loss='huber', f_scale=.04, max_nfev=15)
         pose = (float(fit.x[0]), float(fit.x[1]), angle(float(fit.x[2])))
@@ -311,15 +342,19 @@ def intrinsic_ambiguity(snapshot):
     Look for a substantial alternative placement of the observed map against
     itself, including free-space conflicts. No canvas/world edge is a wall.
     """
-    classes = np.where(snapshot.data < 0, 0, np.where(snapshot.data <= 25, 1,
-                       np.where(snapshot.data < 65, 2, 3))).astype(np.uint8)
-    key = (snapshot.resolution, classes.shape, hashlib.sha256(classes.tobytes()).digest())
+    classes = np.zeros(snapshot.data.shape, np.uint8)
+    classes[snapshot.data >= 0] = 1
+    classes[snapshot.data > 25] = 2
+    classes[snapshot.data >= 65] = 3
+    key = (snapshot.resolution, classes.shape, hashlib.sha256(classes).digest())
+    del classes
     if key in _symmetry_cache:
         return _symmetry_cache[key]
     edges = snapshot.occupied(3000, edges=True)
     result = False
     if len(edges) >= 40:
         centre = np.mean(edges, axis=0)[None, :]
+        view = _AssessmentView(snapshot)
         for initial in _geometry_hypotheses(snapshot, snapshot):
             if registration_cancelled():
                 return False
@@ -330,7 +365,7 @@ def intrinsic_ambiguity(snapshot):
             if (np.linalg.norm(transform_points(pose, centre)-centre) < .8
                     and abs(angle(pose[2])) < math.radians(20)):
                 continue
-            quality = assess(snapshot, snapshot, pose)
+            quality = assess(view, view, pose)
             if quality and quality[0] >= .85 and quality[1] >= .65 and quality[2] <= .10:
                 result = True
                 break
@@ -342,6 +377,8 @@ def intrinsic_ambiguity(snapshot):
 
 def register(a, b, diagnostics=None):
     """Return source-from-target or None; ambiguity is never forced to a pose."""
+    a_view = _AssessmentView(a)
+    b_view = a_view if b is a else _AssessmentView(b)
     if diagnostics is not None:
         diagnostics.clear()
         diagnostics.update(feature_matches=0, hypotheses=0,
@@ -354,7 +391,7 @@ def register(a, b, diagnostics=None):
         return match
 
     def evaluate(pose):
-        stats = assess(a, b, pose)
+        stats = assess(a_view, b_view, pose)
         if diagnostics is not None:
             category = ('unsupported' if stats is None else 'below_floor'
                         if stats[0] < .68 or stats[2] > .12 else 'plausible')
@@ -495,11 +532,9 @@ class ConstraintGraph:
         self.edges = {}
         self.sigmas = {}
         self.anchor = None
+        self.refinement_cache = None
 
-    def poses(self, root=None):
-        root = root or self.anchor
-        if root is None:
-            return {}
+    def _tree_poses(self, root):
         result = {tuple(root): (0., 0., 0.)}
         pending = True
         while pending:
@@ -511,6 +546,65 @@ class ConstraintGraph:
                 elif b in result and a not in result:
                     result[a] = compose(result[b], inverse(pose))
                     pending = True
+        return result
+
+    @staticmethod
+    def _refine_component(tree, edges):
+        anchor = min(tree)
+        nodes = sorted(key for key in tree if key != anchor)
+        initial = np.concatenate([tree[key] for key in nodes])
+
+        def unpack(values):
+            poses = {anchor: (0., 0., 0.)}
+            poses.update((key, tuple(values[3*i:3*i+3])) for i, key in enumerate(nodes))
+            return poses
+
+        def errors(poses):
+            for a, b, observed, sigma, yaw_sigma in edges:
+                predicted = compose(inverse(poses[a]), poses[b])
+                yield (predicted[0]-observed[0], predicted[1]-observed[1],
+                       angle(predicted[2]-observed[2]), sigma, yaw_sigma)
+
+        def residual(values):
+            result = []
+            for dx, dy, dyaw, sigma, yaw_sigma in errors(unpack(values)):
+                result.extend((dx/max(sigma, .025), dy/max(sigma, .025),
+                               dyaw/max(yaw_sigma, math.radians(.5))))
+            return result
+
+        try:
+            fit = least_squares(residual, initial, loss='soft_l1', max_nfev=30)
+        except (ValueError, FloatingPointError):
+            return None
+        if not fit.success or not np.isfinite(fit.x).all():
+            return None
+        result = unpack(fit.x)
+        if any(math.hypot(dx, dy) > MAX_CYCLE_TRANSLATION_ERROR
+               or abs(dyaw) > MAX_CYCLE_YAW_ERROR for dx, dy, dyaw, _, _ in errors(result)):
+            return None
+        return result
+
+    def poses(self, root=None):
+        root = root or self.anchor
+        if root is None:
+            return {}
+        root = tuple(root)
+        tree = self._tree_poses(root)
+        edges = tuple((a, b, measured, *self.sigmas.get((a, b), (.05, math.radians(1))))
+                      for (a, b), (measured, _) in sorted(self.edges.items()) if a in tree and b in tree)
+        # A chain already satisfies its measurements. Only a genuine cycle
+        # contributes redundant evidence for refining the relative origins.
+        if len({frozenset((a, b)) for a, b, *_ in edges}) < len(tree):
+            return tree
+        if self.refinement_cache is None or self.refinement_cache[0] != edges:
+            canonical = min(tree)
+            self.refinement_cache = edges, self._refine_component(self._tree_poses(canonical), edges)
+        solution = self.refinement_cache[1]
+        if solution is None:
+            return tree
+        from_canonical = inverse(solution[root])
+        result = {key: compose(from_canonical, value) for key, value in solution.items()}
+        result[root] = (0., 0., 0.)
         return result
 
     def uncertainties(self, root=None):
@@ -536,11 +630,13 @@ class ConstraintGraph:
         if (source == target or not np.isfinite(transform).all() or len(transform) != 3
                 or not math.isfinite(sigma) or not math.isfinite(yaw_sigma) or min(sigma, yaw_sigma) < 0):
             return False
-        existing = self.poses(source)
+        # Keep the original cycle admission fence. A joint fit must not hide
+        # a new measurement that disagrees with the already accepted path.
+        existing = self._tree_poses(source)
         if target in existing:
             predicted = existing[target]
-            if (math.dist(predicted[:2], transform[:2]) > 0.15
-                    or abs(angle(predicted[2]-transform[2])) > math.radians(3)):
+            if (math.dist(predicted[:2], transform[:2]) > MAX_CYCLE_TRANSLATION_ERROR
+                    or abs(angle(predicted[2]-transform[2])) > MAX_CYCLE_YAW_ERROR):
                 return False
         old = self.edges.get((source, target))
         if old and old[1] > score + 0.1:
@@ -563,11 +659,14 @@ def dynamic_fusion(layers, resolution=0.05, padding=0.75, max_cells=1_000_000):
         return None
     corners = []
     for data, res, ox, oy, oyaw, pose in layers:
-        yy, xx = np.where(np.asarray(data) >= 0)
-        if not len(xx):
+        known = np.asarray(data) >= 0
+        rows = np.flatnonzero(known.any(axis=1))
+        if not len(rows):
             continue
-        bounds = [[xx.min()*res, yy.min()*res], [(xx.max()+1)*res, yy.min()*res],
-                  [(xx.max()+1)*res, (yy.max()+1)*res], [xx.min()*res, (yy.max()+1)*res]]
+        cols = np.flatnonzero(known.any(axis=0))
+        x0, x1 = cols[0]*res, (cols[-1]+1)*res
+        y0, y1 = rows[0]*res, (rows[-1]+1)*res
+        bounds = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
         corners.extend(transform_points(compose(pose, (ox, oy, oyaw)), bounds))
     if not corners:
         return None
@@ -580,9 +679,19 @@ def dynamic_fusion(layers, resolution=0.05, padding=0.75, max_cells=1_000_000):
 
 
 def voronoi_mask(shape, resolution, origin, seeds, owner, margin=0.35):
-    yy, xx = np.indices(shape)
+    if owner not in seeds or any(not all(math.isfinite(v) for v in p[:2]) for p in seeds.values()):
+        raise ValueError('invalid regional seed')
+    yy, xx = np.ogrid[:shape[0], :shape[1]]
     x, y = origin[0]+(xx+0.5)*resolution, origin[1]+(yy+0.5)*resolution
-    keys = sorted(seeds)
-    distances = np.stack([(x-seeds[n][0])**2+(y-seeds[n][1])**2 for n in keys])
-    allowed = np.argmin(distances, axis=0) == keys.index(owner)
+
+    def squared_distance(seed):
+        return (x-seed[0])**2 + (y-seed[1])**2
+
+    own = squared_distance(seeds[owner])
+    allowed = np.ones(shape, dtype=bool)
+    for name, seed in seeds.items():
+        if name != owner:
+            # Match argmin over sorted names, including equidistant boundary cells.
+            other = squared_distance(seed)
+            allowed &= own < other if name < owner else own <= other
     return ndimage.distance_transform_edt(allowed)*resolution >= margin

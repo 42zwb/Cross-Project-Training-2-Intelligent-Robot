@@ -34,18 +34,28 @@ class PeerClient:
                 lambda m, n=name: self.event_cb(n, m), EVENT_QOS)
 
     def state_cb(self, name, msg):
-        if (msg.session_id == self.session and msg.robot_id == name
-                and self.state_replay.accept(name, msg.boot_id, msg.sequence, msg.map_epoch)):
-            try:
-                details = loads(msg.details_json)
-            except ValueError:
-                return
+        if msg.session_id != self.session or msg.robot_id != name:
+            return
+        try:
+            details = loads(msg.details_json)
+        except ValueError:
+            return
+        # A corrupt packet must not retire a healthy boot or advance its sequence.
+        if self.state_replay.accept(name, msg.boot_id, msg.sequence, msg.map_epoch):
+            previous = self.mappings.get(name)
+            if previous and (previous[1].boot_id, previous[1].map_epoch) != (msg.boot_id, msg.map_epoch):
+                del self.mappings[name]
             self.states[name] = time.monotonic(), msg, details
 
     def mapping_cb(self, name, msg):
         if msg.session_id == self.session and msg.robot_id == name:
             current = self.states.get(name)
             if current and (current[1].boot_id != msg.boot_id or current[1].map_epoch != msg.map_epoch):
+                return
+            old = self.mappings.get(name)
+            # Same-revision updates may contain newly confirmed alignment.
+            if (old and old[1].boot_id == msg.boot_id and old[1].map_epoch == msg.map_epoch
+                    and msg.revision < old[1].revision):
                 return
             try:
                 details = loads(msg.details_json)
@@ -54,7 +64,8 @@ class PeerClient:
             self.mappings[name] = time.monotonic(), msg, details
 
     def event_cb(self, name, msg):
-        if (msg.session_id != self.session or msg.robot_id != name
+        pending = self.replies.get(msg.mission_id)
+        if (pending is None or msg.session_id != self.session or msg.robot_id != name
                 or name not in self.states or self.states[name][1].boot_id != msg.boot_id
                 or not self.event_replay.accept(name, msg.boot_id, msg.sequence)):
             return
@@ -63,7 +74,7 @@ class PeerClient:
         except ValueError:
             return
         if msg.phase == msg.MISSION_VOTE or data.get('operation') == 'save':
-            self.replies.setdefault(msg.mission_id, {})[name] = (msg.boot_id, data)
+            pending[name] = (msg.boot_id, data)
 
     def spin(self, seconds=.05):
         if self.owned:
@@ -205,11 +216,23 @@ class PeerClient:
         while (operation not in ('pause', 'estop') and time.monotonic() < membership_deadline
                and not stopping()):
             self.spin(.05)
-            if sum(time.monotonic()-r[0] < 1.5 for r in self.states.values()) == 3:
+            if sum(time.monotonic()-r[0] < 1.5 for r in self.states.copy().values()) == 3:
                 break
         captured = time.monotonic()
-        msg.participant_boot_ids = [self.states[n][1].boot_id
-            if n in self.states and captured-self.states[n][0] < 1.5 else '' for n in MEMBERS]
+        states = self.states.copy()
+        msg.participant_boot_ids = [states[n][1].boot_id
+            if n in states and captured-states[n][0] < 1.5 else '' for n in MEMBERS]
+        # The gateway also receives votes for other clients' missions. Only
+        # retain replies while this caller is waiting, including on exceptions.
+        pending = {}
+        self.replies[msg.command_id] = pending
+        try:
+            return self._wait_for_votes(msg, pending, required_members, timeout, stopping)
+        finally:
+            self.replies.pop(msg.command_id, None)
+
+    def _wait_for_votes(self, msg, pending, required_members, timeout, stopping):
+        operation = msg.kind
         end, published = time.monotonic()+timeout, 0.
         msg.expires_at = end
         while time.monotonic() < end and not stopping():
@@ -218,8 +241,9 @@ class PeerClient:
                 self.publisher.publish(msg)
                 published = now
             self.spin(.02)
-            current = {n: s for n, s in self.states.items() if now-s[0] < 1.5}
-            replies = {n: value[1] for n, value in self.replies.get(msg.command_id, {}).items()
+            now = time.monotonic()
+            current = {n: s for n, s in self.states.copy().items() if now-s[0] < 1.5}
+            replies = {n: value[1] for n, value in pending.copy().items()
                        if n in current and current[n][1].boot_id == value[0]}
             need = 3 if operation in ('formation', 'regions') else 2
             if operation == 'save':
@@ -242,7 +266,7 @@ class PeerClient:
             if rejected and len(current)-len(rejected) < need:
                 return {'success': False, 'message': '；'.join(rejected), 'results': replies}
         return {'success': False, 'message': '未取得足够的新鲜成员确认，任务未获准',
-                'command_id': msg.command_id, 'results': self.replies.get(msg.command_id, {})}
+                'command_id': msg.command_id, 'results': pending.copy()}
 
     def close(self):
         if self.owned:

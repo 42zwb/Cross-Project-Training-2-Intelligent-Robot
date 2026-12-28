@@ -54,20 +54,22 @@ def validate_formation_plan(plan, command, poses, grid, team_from_local, clearan
             samples = []
             for start, end in zip(points, points[1:]):
                 count = max(1, int(math.ceil(np.linalg.norm(end-start)/grid.res)))
-                if count > 2000:
+                if count > 2000 or len(samples) + count + 1 > 50000:
                     return False
-                samples.extend(np.linspace(start, end, count+1))
-            if len(samples) > 50000:
-                return False
+                if count == 1:
+                    samples.extend((start, end))
+                else:
+                    samples.extend(np.linspace(start, end, count+1))
             sample = np.asarray(samples)
             for i, peer in enumerate(current):
                 if i != owner and np.min(np.linalg.norm(sample-peer[:2], axis=1)) < clearance:
                     return False
             local = transform_points(local_from_team, sample)
-            for point in local:
-                cell = grid.cell(point)
-                if not grid.inside(cell) or not allowed[cell]:
-                    return False
+            x, y = np.floor((local - grid.origin) / grid.res).T
+            if not ((x >= 0) & (x < grid.w) & (y >= 0) & (y < grid.h)).all():
+                return False
+            if not allowed[y.astype(np.intp), x.astype(np.intp)].all():
+                return False
             current[owner] = target
         return all(math.dist(current[i], slots[assignment[i]]) < .01 for i in range(3))
     except (KeyError, TypeError, ValueError, IndexError, OverflowError):

@@ -13,11 +13,13 @@ sudo apt install python3-rosdep python3-colcon-common-extensions \
 source /opt/ros/humble/setup.bash
 rosdep update
 rosdep install --from-paths src --ignore-src --rosdistro humble -y
-colcon build --base-paths src --symlink-install
+colcon build --base-paths src ../multi_robot/src/fleet_bridge --symlink-install
 source ./env.sh
 ```
 
 `env.sh` 为 Bash 的 `source` 入口。它加载本工作空间的构建结果，配置 ROS 域 74、CycloneDDS 及 Gazebo 分区 `tb4_single_demo`。启动、控制与诊断终端均从 `single_robot` 目录执行 `source ./env.sh`。
+
+完整仓库的构建命令会将共享的 [fleet_bridge](../multi_robot/src/fleet_bridge/) 编入单车工作区，启动时自动选择它，退出时主动释放桥接句柄并等待 ROS 信号线程结束。日志应出现“使用工作区桥接”。系统包保持原样。单独下载单车目录时可用 `colcon build --base-paths src --symlink-install`，此时自动回退到系统桥接，在部分 Humble 版本上退出时可能遇到桥接进程异常。可用 `bridge_backend:=managed` 要求工作区桥接可用，或用 `bridge_backend:=system` 显式选择系统实现。使用自定义 `launch-prefix` 时，自动模式优先保留自定义前缀。
 
 ## 快速开始
 

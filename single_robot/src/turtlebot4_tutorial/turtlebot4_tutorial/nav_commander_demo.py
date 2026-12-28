@@ -5,19 +5,24 @@ import time
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.action import NavigateToPose
 from nav2_simple_commander.robot_navigator import BasicNavigator, TaskResult
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
+from std_srvs.srv import Empty
 
 from .common import make_pose, normalize_namespace, parse_cli_args
+from .initial_pose_publisher import make_initial_pose, matches_initial_pose
 
 
 def wait_for_lifecycle_active(navigator, node_name, deadline):
     client = navigator.create_client(GetState, f'{node_name}/get_state')
     request = GetState.Request()
     while rclpy.ok() and time.monotonic() < deadline:
-        if not client.wait_for_service(timeout_sec=0.5):
+        remaining = max(0.0, deadline - time.monotonic())
+        if not client.wait_for_service(timeout_sec=min(remaining, 0.5)):
             continue
         future = client.call_async(request)
         remaining = max(deadline - time.monotonic(), 0.0)
@@ -36,33 +41,76 @@ def wait_for_lifecycle_active(navigator, node_name, deadline):
     return False
 
 
-def wait_for_nav2_active(navigator, timeout, set_initial_pose):
+def wait_for_relocalization(navigator, pose, deadline):
+    """Wait for a new AMCL estimate following an explicit initial pose reset."""
+    message = make_initial_pose(*pose)
+    publisher = navigator.initial_pose_pub
+    next_seed = 0.0
+    request_update_at = math.inf
+    seed_stamp_ns = 0
+    confirmed = False
+
+    def on_amcl_pose(update):
+        nonlocal confirmed
+        confirmed = matches_initial_pose(
+            update, *pose, seed_stamp_ns, navigator.get_clock().now().nanoseconds)
+
+    sub = navigator.create_subscription(
+        PoseWithCovarianceStamped, 'amcl_pose', on_amcl_pose, qos_profile_sensor_data)
+    nomotion_update = navigator.create_client(Empty, 'request_nomotion_update')
+    try:
+        while rclpy.ok() and time.monotonic() < deadline:
+            if confirmed:
+                return True
+            wall_now = time.monotonic()
+            now = navigator.get_clock().now()
+            if (now.nanoseconds > 0 and wall_now >= next_seed
+                    and publisher.get_subscription_count() > 0):
+                message.header.stamp = now.to_msg()
+                seed_stamp_ns = now.nanoseconds
+                publisher.publish(message)
+                request_update_at = wall_now + 0.5
+                next_seed = wall_now + 3.0
+            elif wall_now >= request_update_at:
+                if nomotion_update.service_is_ready():
+                    nomotion_update.call_async(Empty.Request())
+                request_update_at = math.inf
+            rclpy.spin_once(navigator, timeout_sec=min(0.2, max(0.0, deadline - time.monotonic())))
+        return False
+    finally:
+        navigator.destroy_client(nomotion_update)
+        navigator.destroy_subscription(sub)
+
+
+def wait_for_nav2_active(navigator, timeout, initial_pose):
     deadline = time.monotonic() + timeout
     if not wait_for_lifecycle_active(navigator, 'amcl', deadline):
         return False
-    while (rclpy.ok() and not navigator.initial_pose_received
-           and time.monotonic() < deadline):
-        if set_initial_pose:
-            navigator.initial_pose.header.stamp = navigator.get_clock().now().to_msg()
-            navigator._setInitialPose()
-        rclpy.spin_once(navigator, timeout_sec=0.5)
-    if not navigator.initial_pose_received:
-        return False
+    if initial_pose is not None:
+        if not wait_for_relocalization(navigator, initial_pose, deadline):
+            return False
+    else:
+        while (rclpy.ok() and not navigator.initial_pose_received
+               and time.monotonic() < deadline):
+            rclpy.spin_once(navigator, timeout_sec=min(0.5, max(0.0, deadline - time.monotonic())))
+        if not navigator.initial_pose_received:
+            return False
     return wait_for_lifecycle_active(navigator, 'bt_navigator', deadline)
 
 
 def wait_for_task(navigator, deadline, timeout):
-    while not navigator.isTaskComplete():
-        if time.monotonic() >= deadline:
-            navigator.get_logger().error(
-                f'导航目标超过 {timeout:.1f} 秒，正在取消。')
-            return False
+    while rclpy.ok() and time.monotonic() < deadline:
+        if navigator.isTaskComplete():
+            break
         feedback = navigator.getFeedback()
         if feedback is not None:
             remaining = feedback.distance_remaining
             navigator.get_logger().info(f'剩余距离: {remaining:.2f} m',
                                         throttle_duration_sec=2.0)
-        time.sleep(0.1)
+    else:
+        if rclpy.ok():
+            navigator.get_logger().error(f'导航目标超过 {timeout:.1f} 秒，正在取消。')
+        return False
     result = navigator.getResult()
     if result == TaskResult.SUCCEEDED:
         navigator.get_logger().info('导航成功。')
@@ -146,19 +194,21 @@ class GoalSender:
                 return True
             if self.response_processed:
                 if self.navigator.goal_handle is None:
+                    if self.response_failed:
+                        break
+                    return True
+                if result_is_terminal(self.navigator.result_future):
                     return True
                 if self.cancel_future is not None and self.cancel_future.done():
                     try:
-                        if not self.cancel_future.result().goals_canceling:
-                            break
+                        acknowledged = bool(self.cancel_future.result().goals_canceling)
                     except Exception:
-                        break
+                        acknowledged = False
                     if self.navigator.result_future is None:
-                        self.navigator.get_logger().warning(
-                            '取消已确认，但没有导航结束结果；请检查机器人状态。')
-                        return False
-                    if result_is_terminal(self.navigator.result_future):
-                        return True
+                        if acknowledged:
+                            self.navigator.get_logger().warning(
+                                '取消已确认，但没有导航结束结果；请检查机器人状态。')
+                        break
                     if self.navigator.result_future.done():
                         break
             rclpy.spin_once(self.navigator, timeout_sec=0.1)
@@ -184,17 +234,16 @@ def cancel_task(navigator, timeout=5.0):
     deadline = time.monotonic() + timeout
     future = navigator.goal_handle.cancel_goal_async()
     rclpy.spin_until_future_complete(navigator, future, timeout_sec=timeout)
-    if not future.done() or not future.result().goals_canceling:
-        navigator.get_logger().error('导航服务器未确认取消目标。')
-        return False
+    if result_is_terminal(navigator.result_future):
+        return True
     if navigator.result_future is None:
-        navigator.get_logger().error('取消已确认，但结果订阅不可用，无法确认目标结束。')
+        navigator.get_logger().error('结果订阅不可用，无法确认目标结束。')
         return False
     remaining = max(0.0, deadline - time.monotonic())
     rclpy.spin_until_future_complete(
         navigator, navigator.result_future, timeout_sec=remaining)
     if not result_is_terminal(navigator.result_future):
-        navigator.get_logger().warning('取消已确认，但导航结束结果尚未确认。')
+        navigator.get_logger().warning('导航结束状态未确认，请检查机器人状态。')
         return False
     return True
 
@@ -231,14 +280,12 @@ def main():
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     navigator = BasicNavigator(namespace=namespace)
     set_initial_pose = args.set_initial_pose or initial_pose != (0.0, 0.0, 0.0)
-    if set_initial_pose:
-        navigator.setInitialPose(make_pose(navigator, *initial_pose))
     success = True
     sender = None
     try:
         navigator.get_logger().info('等待 Nav2 激活……')
         if not wait_for_nav2_active(
-                navigator, args.nav2_timeout, set_initial_pose):
+                navigator, args.nav2_timeout, initial_pose if set_initial_pose else None):
             raise RuntimeError(
                 f'Nav2 或 AMCL 定位未在 {args.nav2_timeout:.1f} 秒内就绪；'
                 '可用 --set-initial-pose 发布初始位姿')
@@ -264,6 +311,7 @@ def main():
                     raise RuntimeError(f'目标 {index} 未完成')
                 sender = None
             loop += 1
+        success = args.loops > 0 and loop == args.loops
     except (KeyboardInterrupt, RuntimeError) as error:
         navigator.get_logger().warning(str(error) or '用户中断巡航。')
         success = False

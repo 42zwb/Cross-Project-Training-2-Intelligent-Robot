@@ -2,6 +2,7 @@
 """Peer-mode mission acceptance. No simulator truth is read during control."""
 import argparse
 import json
+import math
 from pathlib import Path
 import time
 from runtime_context import RuntimeClient
@@ -9,7 +10,8 @@ from fleet_control.geometry import Grid
 from fleet_mapping.grid import load_map
 from fleet_control.peer_protocol import MEMBERS
 from peer_acceptance_readiness import ReadinessHold
-from peer_acceptance_routes import formation_target, short_patrol
+from peer_acceptance_routes import formation_target, patrol_routes, patrol_release
+from peer_acceptance_staging import release_clock_delay, release_state_valid, release_segment_clear
 
 
 def main():
@@ -36,7 +38,7 @@ def main():
             raise RuntimeError(result['message'])
         return result
 
-    def wait(check, seconds, context):
+    def wait(check, seconds, context, interval=.3):
         end, last_report = time.monotonic()+seconds, 0.
         while time.monotonic() < end:
             state = api.state(timeout=.3)
@@ -50,7 +52,7 @@ def main():
                 record('progress', context=context, mode=state.get('mode'), ready=state.get('team_ready'),
                        robots={n: {k: r.get(k) for k in ('pose', 'travel', 'goal', 'safety')} for n, r in state['robots'].items()})
                 last_report = time.monotonic()
-            time.sleep(.3)
+            time.sleep(interval)
         raise TimeoutError(context+'超时')
 
     def saved_replicas(directory):
@@ -90,12 +92,50 @@ def main():
             record('exploration_complete', seconds=time.monotonic()-started)
         state, replicas = saved_replicas(run/'results/explored')
         poses = {name: state['robots'][name]['pose'] for name in MEMBERS}
-        routes = {}
-        for name in MEMBERS:
-            route = short_patrol(replicas[name], poses[name], [poses[n] for n in MEMBERS if n != name])
-            if route is None:
-                raise RuntimeError(name+' 没有可验证的短程巡逻路线')
-            routes[name] = route
+        routes = patrol_routes(replicas, poses)
+        if routes is None:
+            release = patrol_release(replicas, poses)
+            if release is None:
+                raise RuntimeError('没有同时支持三车巡逻的路线或安全退让方案')
+            owner, target = release['owner'], release['target']
+            frame = state['coordinate_frame']
+            identities = {n: (r['boot_id'], r['map_epoch']) for n, r in state['robots'].items()}
+
+            def guarded(value):
+                at = time.monotonic()
+                delay = release_clock_delay(value, release, identities, frame, at)
+                if delay:
+                    time.sleep(delay)
+                now = time.monotonic()
+                if not release_state_valid(value, release, identities, frame, now, state_elapsed=now-at):
+                    raise RuntimeError('巡逻前退让的定位、车距、静止同伴或走廊失效')
+                return value['robots'][owner]['mode'] == 'PATROL_COMPLETE'
+
+            current = api.state(timeout=.3)
+            guarded(current)
+            robots = current['robots']
+            if not release_segment_clear(replicas[owner], robots[owner]['pose'], target,
+                                         [robots[n]['pose'] for n in release['others']]):
+                raise RuntimeError('巡逻前退让的直线路径不再可行')
+            record('patrol_release', release=release, identities=identities)
+            send('command', {'command': 'patrol', 'argument': json.dumps(dict(routes={owner: [target]},
+                coordinate_frame=frame, cycles=1, dwell=0, goal_timeout=120))})
+            wait(guarded, 120, '巡逻前单车安全退让', interval=.05)
+            send('command', {'command': 'pause'})
+            ready = ReadinessHold(MEMBERS, all_members=True)
+            def settled(value):
+                guarded(value)
+                return ready.update(value, time.monotonic())
+            wait(settled, 60, '退让后停车确认', interval=.05)
+            state, replicas = saved_replicas(run/'results/after-patrol-release')
+            guarded(state)
+            poses = {n: state['robots'][n]['pose'] for n in MEMBERS}
+            if any(math.dist(poses[owner][:2], poses[n][:2]) < 1. for n in release['others']):
+                raise RuntimeError('退让后车距不足')
+            routes = patrol_routes(replicas, poses)
+            if routes is None:
+                raise RuntimeError('退让后观测地图仍不支持完整三车巡逻')
+            record('patrol_release_complete', poses=poses)
         send('command', {'command': 'patrol', 'argument': json.dumps(dict(routes=routes,
             coordinate_frame=state['coordinate_frame'], cycles=1, dwell=0, goal_timeout=120))})
         wait(lambda s: s['mode'] == 'PATROL_COMPLETE', 300, '航点巡逻')

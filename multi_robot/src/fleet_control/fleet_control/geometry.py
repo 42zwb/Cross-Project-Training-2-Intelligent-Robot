@@ -4,6 +4,7 @@ import heapq
 import itertools
 import math
 import time
+from functools import lru_cache
 import numpy as np
 from scipy import ndimage
 from scipy.sparse import csr_matrix
@@ -179,9 +180,9 @@ class Grid:
         self.region_clearance = region_margin + robot_radius + 0.03
         self.inter_robot_clearance = 2.0 * robot_radius + 0.14
         self.h, self.w = self.data.shape
-        self.yy, self.xx = np.indices(self.data.shape)
-        self.world_x = self.origin[0] + (self.xx + .5) * res
-        self.world_y = self.origin[1] + (self.yy + .5) * res
+        yy, xx = np.ogrid[:self.h, :self.w]
+        self.world_x = np.broadcast_to(self.origin[0] + (xx + .5) * res, self.data.shape)
+        self.world_y = np.broadcast_to(self.origin[1] + (yy + .5) * res, self.data.shape)
         self._gain_cache = {}
         self._route_cache = {}
         self.clearance = ndimage.distance_transform_edt(
@@ -210,7 +211,7 @@ class Grid:
         if radius is None:
             radius = self.clearance_radius
         ok = (self.data == 0) & (self.free_clearance >= radius)
-        x, y = self.world_x, self.world_y
+        x, y = self.world_x[:1, :], self.world_y[:, :1]
         if region is not None:
             ok &= (
                 (x >= region[0] + self.region_clearance)
@@ -225,7 +226,10 @@ class Grid:
             )
         return ok
 
-    def astar(self, start, goal, ok):
+    def astar(self, start, goal, ok, *, cost_only=False):
+        """Find a safe path, optionally returning its cost without building the route."""
+        if np.shape(ok) != self.data.shape:
+            raise ValueError('planning mask and grid dimensions must match')
         s, t = self.cell(start), self.cell(goal)
         if not self.inside(s) or not self.inside(t) or not ok[t]:
             return None
@@ -233,43 +237,49 @@ class Grid:
             # Only permit a small initial clearance relaxation, never tunnel through a wall.
             if self.data[s] != 0 or self.clearance[s] < 0.19:
                 return None
-        queue = [(0.0, 0.0, s)]
-        cost = {s: 0.0}
+        # One blocked border removes eight bounds checks per expansion.
+        # Row-major ids preserve the old (row, column) tie-break in the heap.
+        stride = self.w + 2
+        mask = np.zeros((self.h + 2, stride), dtype=bool)
+        mask[1:-1, 1:-1] = ok
+        walkable = memoryview(mask).cast('B')
+        start_id = (s[0] + 1) * stride + s[1] + 1
+        target_id = (t[0] + 1) * stride + t[1] + 1
+        steps = ((0, 1), (0, -1), (stride, 0), (-stride, 0),
+                 (stride, 1), (stride, -1), (-stride, 1), (-stride, -1))
+        queue = [(0.0, 0.0, start_id)]
+        cost = {start_id: 0.0}
         parent = {}
-        seen = set()
+        seen = bytearray(mask.size)
         while queue:
             _, g, u = heapq.heappop(queue)
-            if u in seen:
+            if seen[u]:
                 continue
-            seen.add(u)
-            if u == t:
-                path = [u]
-                while u != s:
+            seen[u] = 1
+            if u == target_id:
+                if cost_only:
+                    return g * self.res
+                path = []
+                while True:
+                    path.append(self.point(divmod(u - stride - 1, stride)))
+                    if u == start_id:
+                        break
                     u = parent[u]
-                    path.append(u)
-                return g * self.res, [self.point(c) for c in path[::-1]]
-            for dy, dx in [
-                (0, 1),
-                (0, -1),
-                (1, 0),
-                (-1, 0),
-                (1, 1),
-                (1, -1),
-                (-1, 1),
-                (-1, -1),
-            ]:
-                v = (u[0] + dy, u[1] + dx)
-                if not self.inside(v) or not ok[v]:
+                path.reverse()
+                return g * self.res, path
+            for dy, dx in steps:
+                v = u + dy + dx
+                if not walkable[v] or seen[v]:
                     continue
-                if dy and dx and (not ok[u[0], v[1]] or not ok[v[0], u[1]]):
+                if dy and dx and (not walkable[u + dx] or not walkable[u + dy]):
                     continue
                 ng = g + (1.41421356237 if dx and dy else 1.0)
-                if ng < cost.get(v, float("inf")):
+                if ng < cost.get(v, math.inf):
                     cost[v] = ng
-                    parent[v] = u
-                    heapq.heappush(
-                        queue, (ng + math.hypot(v[0] - t[0], v[1] - t[1]), ng, v)
-                    )
+                    if not cost_only:
+                        parent[v] = u
+                    y, x = divmod(v - stride - 1, stride)
+                    heapq.heappush(queue, (ng + math.hypot(y - t[0], x - t[1]), ng, v))
         return None
 
     def visible_unknown(self, cell, sensor_range=3.0):
@@ -373,13 +383,14 @@ class Grid:
         if target_mask is not None:
             band &= target_mask
         stride = max(1, int(round(0.30 / self.res)))
-        yy, xx = np.indices(band.shape)
-        sample = band & (yy % stride == 0) & (xx % stride == 0)
+        sample = np.zeros_like(band)
+        sample[::stride, ::stride] = band[::stride, ::stride]
         # Also retain a representative of every thin/small frontier component;
         # a fixed sampling lattice alone can miss a corner entirely.
         pieces, _ = ndimage.label(band)
+        sampled_labels = set(pieces[sample])
         for label, bounds in enumerate(ndimage.find_objects(pieces), 1):
-            if bounds is None or np.any(sample[bounds] & (pieces[bounds] == label)):
+            if bounds is None or label in sampled_labels:
                 continue
             cells = np.argwhere(pieces[bounds] == label)
             if len(cells):
@@ -427,25 +438,23 @@ class Grid:
                             0.0,
                         )
                     )
-        ranked = sorted(candidates, reverse=True)
-        selected = []
-        for score, p, gain in ranked:
+        skipped = []
+        for score, p, gain in sorted(candidates, reverse=True):
             if any(
-                math.dist(p, q[1]) < max(0.8, self.inter_robot_clearance + 0.2)
-                for q in selected
+                math.dist(p, q) < max(0.8, self.inter_robot_clearance + 0.2)
+                for q in skipped
             ):
                 continue
-            selected.append((score, p, gain))
-            if len(selected) >= 16:
-                break
-        best = None
-        for score, p, gain in selected:
             route = self.field_route(field, p)
-            if route and (best is None or score > best[0]):
-                best = (score, p, route,
+            if route:
+                return (score, p, route,
                         {"visible_unknown_m2": gain, "route_length": route[0],
                          "viewpoints": len(candidates)})
-        return best
+            # Retain the original shortlist spacing if reconstruction fails.
+            skipped.append(p)
+            if len(skipped) >= 16:
+                break
+        return None
 
     def assign_frontier(self, poses, blacklists, visits):
         """Shared targets; their owner always has the shortest feasible route."""
@@ -494,6 +503,12 @@ class Grid:
         return self.frontiers(start, None, reserved, blacklist, visits, target_mask=blocked)
 
 
+def turn_clearance_mask(mask, resolution, radius):
+    """Inset an existing partition by one additional robot radius and cell."""
+    depth = ndimage.distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1]*resolution
+    return depth > radius+resolution
+
+
 def region_entry_margin(robot_radius, region_margin, resolution):
     """The region mask plus the planner's footprint and raster clearance."""
     return region_margin+robot_radius+.03+(robot_radius+.10)+resolution
@@ -516,7 +531,12 @@ def region_return(grid, pose, mask):
         return None
     points = np.column_stack([grid.origin[0]+(xx+.5)*grid.res,
                               grid.origin[1]+(yy+.5)*grid.res])
-    ranked = np.argsort(np.sum((points-pose[:2])**2, axis=1))
+    # A return exactly at the clearance limit easily crosses it again
+    # while Nav2 turns towards the next frontier. Prefer a short additional
+    # inward move, but retain the original admissible set in narrow aisles.
+    room = depth[yy, xx] - (grid.clearance_radius+.12+2*grid.res)
+    distance = np.linalg.norm(points-pose[:2], axis=1)
+    ranked = np.argsort(distance + 1.5*np.maximum(0., .30-room), kind='stable')
     tried = []
     for index in ranked:
         point = points[index]
@@ -534,13 +554,30 @@ def region_return(grid, pose, mask):
 def plan_formation(grid, poses, slots, peer_clearance=None):
     if peer_clearance is None:
         peer_clearance = grid.inter_robot_clearance
+
+    @lru_cache(maxsize=16)
+    def allowed_with_peers(blockers):
+        return grid.allowed(others=blockers, other_clearance=peer_clearance)
+
+    @lru_cache(maxsize=128)
+    def route_between(start, target, blockers):
+        return grid.astar(start, target, allowed_with_peers(blockers))
+
+    def formation_route(mover, target, current):
+        # Path feasibility depends on each stationary peer's current position.
+        blockers = tuple(sorted(tuple(p[:2]) for j, p in enumerate(current) if j != mover))
+        return route_between(tuple(current[mover][:2]), tuple(target[:2]), blockers)
+
+    permutations = tuple(itertools.permutations(range(3)))
     best = None
-    for assign in itertools.permutations(range(3)):
-        for order in itertools.permutations(range(3)):
+    for assign in permutations:
+        for order in permutations:
             current = [tuple(p) for p in poses]
             routes = []
             total = 0.0
             for i in order:
+                if best is not None and total >= best[0]:
+                    break
                 target = slots[assign[i]]
                 if math.dist(current[i][:2], target[:2]) < 0.08:
                     if any(math.dist(target[:2], p[:2]) <= peer_clearance
@@ -549,12 +586,7 @@ def plan_formation(grid, poses, slots, peer_clearance=None):
                     routes.append((i, target, []))
                     current[i] = target
                     continue
-                result = grid.astar(
-                    current[i],
-                    target,
-                    grid.allowed(others=[p for j, p in enumerate(current) if j != i],
-                                 other_clearance=peer_clearance),
-                )
+                result = formation_route(i, target, current)
                 if result is None:
                     break
                 total += result[0]
@@ -568,35 +600,28 @@ def plan_formation(grid, poses, slots, peer_clearance=None):
     ok = grid.allowed()
     yy, xx = np.where(ok)
     samples = [grid.point((y, x)) for y, x in zip(yy[::160], xx[::160])]
+    occupied = list(poses) + list(slots)
     for mover in range(3):
-        others = [p for j, p in enumerate(poses) if j != mover]
         for p in sorted(samples, key=lambda p: math.dist(p, poses[mover][:2]))[:40]:
             if (
-                min(math.dist(p, q[:2]) for q in list(poses) + list(slots))
+                min(math.dist(p, q[:2]) for q in occupied)
                 < max(0.8, peer_clearance + 0.2)
             ):
                 continue
-            r = grid.astar(poses[mover], p, grid.allowed(others=others, other_clearance=peer_clearance))
+            r = formation_route(mover, p, poses)
             if not r:
                 continue
             moved = list(poses)
             moved[mover] = (p[0], p[1], poses[mover][2])
             # Enumerate directly here to bound staging to exactly one temporary move.
-            for assign in itertools.permutations(range(3)):
-                for order in itertools.permutations(range(3)):
+            for assign in permutations:
+                for order in permutations:
                     current = list(moved)
                     routes = [(mover, moved[mover], r[1])]
                     total = r[0]
                     for i in order:
                         target = slots[assign[i]]
-                        path = grid.astar(
-                            current[i],
-                            target,
-                            grid.allowed(
-                                others=[q for j, q in enumerate(current) if j != i],
-                                other_clearance=peer_clearance
-                            ),
-                        )
+                        path = formation_route(i, target, current)
                         if path is None:
                             break
                         routes.append((i, target, path[1]))
